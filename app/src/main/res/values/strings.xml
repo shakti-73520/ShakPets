@@ -1,0 +1,29 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">AntiGem Pet</string>
+    <string name="qs_tile_label">AntiGem Pet</string>
+    <string name="qs_tile_subtitle_off">Off</string>
+    <string name="qs_tile_subtitle_permission">Allow overlay</string>
+    <string name="settings_activity_label">Pet Settings</string>
+    <string name="notif_channel_name">Floating Pet</string>
+    <string name="notif_channel_description">Keeps your floating pet companion active over other apps.</string>
+    <string name="notif_title">%1$s is floating</string>
+    <string name="notif_text">Tap to open Pet Settings, or turn off from Quick Settings.</string>
+    <string name="notif_action_settings">Settings</string>
+    <string name="notif_action_turn_off">Turn off</string>
+    <string name="overlay_permission_title">Display over other apps</string>
+    <string name="overlay_permission_body">Required so your pet can float over other apps. Only the pet itself takes touches; taps outside pass straight through.</string>
+    <string name="overlay_permission_allow">Allow</string>
+    <string name="overlay_permission_granted">Permission granted</string>
+    <string name="qs_tile_card_title">Quick Settings tile</string>
+    <string name="qs_tile_card_body">Toggle your pet anytime from Android Quick Settings. Long-press the tile to open this screen without closing your pet.</string>
+    <string name="qs_tile_add_button">Add tile</string>
+    <string name="qs_tile_added">Tile added to Quick Settings</string>
+    <string name="qs_tile_already_added">Tile is already in Quick Settings</string>
+    <string name="notif_permission_title">Service notification</string>
+    <string name="notif_permission_body">Allow notifications so you can quickly open settings or turn off your pet from the shade.</string>
+    <string name="gpl_notice">Based on AntiGem Pets (GPLv3). Reuses the original pet engine, packs, and Pet Store.</string>
+    <string name="notif_listener_label">AntiGem Pet Companion</string>
+    <string name="permissions_title">Permissions Manager</string>
+    <string name="permissions_subtitle">Review core and optional device permissions</string>
+</resources>

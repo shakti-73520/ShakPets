@@ -1,0 +1,8 @@
+{
+  "name": "Remix AntiGem Pet Companion",
+  "description": "A standalone Android floating pet overlay controlled via Quick Settings, faithfully reproducing original AntiGem pet behaviors.",
+  "requestFramePermissions": [],
+  "majorCapabilities": [
+    "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"
+  ]
+}
