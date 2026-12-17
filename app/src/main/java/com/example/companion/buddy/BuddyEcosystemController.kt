@@ -120,7 +120,7 @@ internal class BuddyEcosystemController {
         val b = buddy ?: return
         val cfg = PetPreferences.settings.value.companion.buddy
         if (!cfg.enabled) return
-        if (p.held || b.held) return
+        if (p.held || b.held || p.videoMode || b.videoMode || p.inMiniGame) return
 
         val nowMs = System.currentTimeMillis()
 

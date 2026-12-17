@@ -72,6 +72,11 @@ object PetEventManager {
         private set
     internal val buddyController = BuddyEcosystemController()
     internal val chaosController = com.example.companion.chaos.ChaosEngineController()
+    internal val miniGameController = com.example.companion.games.PetMiniGameController()
+    internal var localMusicController: com.example.companion.music.LocalMusicController? = null
+        private set
+    internal var smartClipboard: com.example.companion.tools.SmartClipboardManager? = null
+        private set
     private var boundPrimarySim: PetSim? = null
 
     private val _batteryStatus = MutableStateFlow(BatteryStatusSnapshot())
@@ -151,6 +156,8 @@ object PetEventManager {
         )
         buddyController.groqAiService = groq
         buddyController.batteryProvider = { _batteryStatus.value.levelPct }
+        localMusicController = com.example.companion.music.LocalMusicController(app, danceEngine)
+        smartClipboard = com.example.companion.tools.SmartClipboardManager(app)
         danceEngine.onOverDanceHeatTriggered = { _ ->
             if (PetPreferences.settings.value.companion.danceHeatEnabled) {
                 atmosphere.triggerEvent(
@@ -193,6 +200,7 @@ object PetEventManager {
         groqAiService?.attachSim(sim)
         atmosphereController?.attachSim(sim)
         chaosController.attach(sim, null)
+        miniGameController.attachSim(sim)
         appContextHandler?.start(sim)
         sim.onSpecialStarted = { kind ->
             atmosphereController?.triggerEvent(AtmosphereTriggerEvent.PET_SIGNATURE_MOVE, petKind = kind)
@@ -207,6 +215,7 @@ object PetEventManager {
             motionManager?.start()
             groqAiService?.start()
             atmosphereController?.start()
+            smartClipboard?.start()
 
             badgeSyncJob?.cancel()
             badgeSyncJob = scope.launch {
@@ -300,6 +309,9 @@ object PetEventManager {
         danceEngine.attachBuddySim(null)
         buddyController.detach()
         chaosController.stop()
+        miniGameController.stopGame()
+        localMusicController?.stop()
+        smartClipboard?.stop()
         danceEngine.stopAllLoops()
         reactionController?.attachSim(null)
     }

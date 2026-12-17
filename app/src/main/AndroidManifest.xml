@@ -18,6 +18,8 @@
         android:name="android.permission.MANAGE_EXTERNAL_STORAGE"
         tools:ignore="ScopedStorage" />
     <uses-permission android:name="android.permission.READ_MEDIA_AUDIO" />
+    <!-- Strictly optional: used only if user grants Read SMS for full-body OTP code extraction -->
+    <uses-permission android:name="android.permission.READ_SMS" />
 
     <!-- Privacy-safe app discovery for user-selected Notification Companion allowlist -->
     <queries>

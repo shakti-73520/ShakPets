@@ -53,6 +53,7 @@ object PetPreferences {
     private val KEY_REMINDER_JSON = stringPreferencesKey("companion_reminder_json")
     private val KEY_LIVING_JSON = stringPreferencesKey("companion_living_json")
     private val KEY_MOTION_CAL_JSON = stringPreferencesKey("companion_motion_cal_json")
+    private val KEY_QUICK_NOTE = stringPreferencesKey("companion_quick_note")
 
     private const val SYNC_PREFS_NAME = "antigem_pet_sync_cache"
     private const val SYNC_SETTINGS_JSON = "pet_settings_json"
@@ -66,6 +67,7 @@ object PetPreferences {
     private const val SYNC_REMINDER_JSON = "companion_reminder_json"
     private const val SYNC_LIVING_JSON = "companion_living_json"
     private const val SYNC_MOTION_CAL_JSON = "companion_motion_cal_json"
+    private const val SYNC_QUICK_NOTE = "companion_quick_note"
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
@@ -106,6 +108,9 @@ object PetPreferences {
     private val _motionCalibration = MutableStateFlow(MotionCalibrationData())
     val motionCalibration: StateFlow<MotionCalibrationData> = _motionCalibration.asStateFlow()
 
+    private val _quickNote = MutableStateFlow("")
+    val quickNote: StateFlow<String> = _quickNote.asStateFlow()
+
     /** Saved normalized screen position (0..1), or -1f when not yet saved. */
     data class SavedPosition(val fx: Float = -1f, val fy: Float = -1f, val asleep: Boolean = false) {
         val isValid: Boolean get() = fx in 0f..1f && fy in 0f..1f
@@ -136,6 +141,7 @@ object PetPreferences {
         _reminderCheckpoint.value = parseReminderJson(prefs.getString(SYNC_REMINDER_JSON, "") ?: "")
         _livingState.value = LivingPetRuntimeState.fromJson(prefs.getString(SYNC_LIVING_JSON, "") ?: "")
         _motionCalibration.value = MotionCalibrationData.fromJson(prefs.getString(SYNC_MOTION_CAL_JSON, "") ?: "")
+        _quickNote.value = prefs.getString(SYNC_QUICK_NOTE, "") ?: ""
 
         // Reconcile with DataStore in the background.
         scope.launch {
@@ -293,6 +299,16 @@ object PetPreferences {
         val ctx = appContext ?: return
         scope.launch {
             runCatching { ctx.petDataStore.edit { it[KEY_MOTION_CAL_JSON] = json } }
+        }
+    }
+
+    fun saveQuickNote(text: String) {
+        val clipped = text.take(4000)
+        _quickNote.value = clipped
+        syncPrefs?.edit()?.putString(SYNC_QUICK_NOTE, clipped)?.apply()
+        val ctx = appContext ?: return
+        scope.launch {
+            runCatching { ctx.petDataStore.edit { it[KEY_QUICK_NOTE] = clipped } }
         }
     }
 

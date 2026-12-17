@@ -219,7 +219,7 @@ internal class PetSim(d0: Float) {
     var onSpecialStarted: ((PetKind) -> Unit)? = null
 
     var hop = 0f // visual vertical offset (px, negative = up)
-    private var hopV = 0f
+    internal var hopV = 0f
     var spin = 0f
     var wave = 0f // 0..1 right arm raised and waving
     var yawn = 0f
@@ -338,6 +338,14 @@ internal class PetSim(d0: Float) {
     /** Physical 2-pet rigid/elastic collision peer (primary <-> buddy). */
     @Volatile var collisionPeer: PetSim? = null
     private var lastPeerBumpAt = -10f
+    /** Edge-hold lock: keeps pet localized at one edge without autonomous locomotion until tapped. */
+    var positionLocked by mutableStateOf(false)
+    private var edgeHoldAccumS = 0f
+    /** Manual Video/Gaming DND mode: shrinks pet to 50%, perches quietly, and pauses speech bubbles. */
+    var videoMode by mutableStateOf(false)
+    /** True while a mini-game (Flappy Pet, Pet Runner, Tic-Tac-Toe) owns the pet. */
+    var inMiniGame by mutableStateOf(false)
+    val renderScale: Float get() = chaosScale * (if (videoMode) 0.50f else 1f)
 
     fun mood(): Mood = when {
         time < tempMoodUntil -> tempMood
@@ -522,8 +530,70 @@ internal class PetSim(d0: Float) {
             tilt.step((dragVx / d * 0.05f).coerceIn(-32f, 32f), 160f, 9f, dt)
             legs.step((dragVx / d * 0.08f).coerceIn(-45f, 45f), 120f, 6f, dt)
             antenna.step((-dragVx / d * 0.06f).coerceIn(-40f, 40f), 90f, 4f, dt)
+            if (!positionLocked && boundsW > 0f && boundsH > 0f && boundsW < 10_000f) {
+                val snapMargin = 16f * d
+                val dLeft = abs(x - minX())
+                val dRight = abs(maxX() - x)
+                val dTop = abs(y - minY())
+                val dBot = abs(maxY() - y)
+                val minEdge = min(min(dLeft, dRight), min(dTop, dBot))
+                if (minEdge <= snapMargin && hypot(dragVx, dragVy) < 95f * d) {
+                    edgeHoldAccumS += dt
+                    if (edgeHoldAccumS >= 3.0f) {
+                        edgeHoldAccumS = 0f
+                        when (minEdge) {
+                            dLeft -> x = minX()
+                            dRight -> x = maxX()
+                            dTop -> y = minY()
+                            else -> y = maxY()
+                        }
+                        positionLocked = true
+                        vx = 0f
+                        vy = 0f
+                        hop = 0f
+                        hopV = 0f
+                        endTrick()
+                        strong()
+                        burst(P_SPARKLE, 5)
+                        say("Locked to edge! Tap me to unlock 🔒", 2.2f)
+                    }
+                } else {
+                    edgeHoldAccumS = 0f
+                }
+            }
             resolvePeerCollision()
         } else {
+            edgeHoldAccumS = 0f
+            if (positionLocked || videoMode) {
+                vx = 0f
+                vy = 0f
+                hop = 0f
+                hopV = 0f
+                if (trick == Trick.WANDER || trick == Trick.CLIMB_EDGE) endTrick()
+                dragVx = 0f
+                dragVy = 0f
+                prevX = x
+                prevY = y
+                tilt.step(0f, 145f, 10f, dt)
+                climbRot.step(0f, 170f, 13f, dt)
+                legs.step(0f, 90f, 5f, dt)
+                antenna.step(0f, 90f, 4f, dt)
+                return
+            }
+            if (inMiniGame) {
+                vx = 0f
+                vy = 0f
+                if (trick == Trick.WANDER || trick == Trick.CLIMB_EDGE) endTrick()
+                dragVx = 0f
+                dragVy = 0f
+                prevX = x
+                prevY = y
+                tilt.step(tilt.v, 145f, 10f, dt)
+                climbRot.step(0f, 170f, 13f, dt)
+                legs.step(0f, 90f, 5f, dt)
+                antenna.step(0f, 90f, 4f, dt)
+                return
+            }
             if (musicPaused && time >= musicFreezeUntil) musicPaused = false
             val dancingFrozen = musicDancing && (time < musicFreezeUntil || musicPaused)
             if (trick == Trick.WANDER) {
@@ -999,7 +1069,7 @@ internal class PetSim(d0: Float) {
             if (shiverAmt > 0f) shiverAmt = max(0f, shiverAmt - dt * 2.5f)
         }
 
-        if (tuning.alwaysActiveLocomotion && !held && !agentWorking && !musicDancing && !bubbleTrapped && trick == Trick.NONE) {
+        if (!positionLocked && !videoMode && !inMiniGame && tuning.alwaysActiveLocomotion && !held && !agentWorking && !musicDancing && !bubbleTrapped && trick == Trick.NONE) {
             if (time >= nextActiveRoamAt) {
                 if (sleeping) sleeping = false
                 val roll = Random.nextInt(100)
@@ -1018,7 +1088,7 @@ internal class PetSim(d0: Float) {
             }
         }
 
-        if (!held && !sleeping && !agentWorking && trick == Trick.NONE) {
+        if (!held && !sleeping && !agentWorking && !inMiniGame && !videoMode && trick == Trick.NONE) {
             if (!tuning.alwaysActiveLocomotion && idleFor() > tuning.sleepAfterS) {
                 sleeping = true
                 nextFx = time + 0.4f
@@ -1036,7 +1106,7 @@ internal class PetSim(d0: Float) {
                         roll < 94 -> Trick.SPECIAL
                         else -> Trick.DANCE
                     }
-                    if ((t == Trick.WANDER || t == Trick.CLIMB_EDGE) && !tuning.wander) t = Trick.LOOK_AROUND
+                    if ((t == Trick.WANDER || t == Trick.CLIMB_EDGE) && (!tuning.wander || positionLocked || videoMode)) t = Trick.LOOK_AROUND
                     startTrick(t)
                 }
                 scheduleNextTrick()
@@ -1252,6 +1322,7 @@ internal class PetSim(d0: Float) {
 
     /** Shows a speech bubble scaled dynamically to word count so jokes stay long enough to read cleanly. */
     fun say(text: String, dur: Float = 2.4f, force: Boolean = false) {
+        if (videoMode) return
         if (!tuning.speech && !force) return
         speechText = text
         speechVisible = true
@@ -1295,6 +1366,7 @@ internal class PetSim(d0: Float) {
     }
 
     fun startTrick(t: Trick) {
+        if ((positionLocked || videoMode || inMiniGame) && (t == Trick.WANDER || t == Trick.CLIMB_EDGE)) return
         trick = t
         trickT = 0f
         lastBeat = -1
@@ -2068,6 +2140,15 @@ internal class PetSim(d0: Float) {
             return
         }
         if (time - wokeAt < 1f) return // this tap just woke it up
+        if (positionLocked) {
+            positionLocked = false
+            edgeHoldAccumS = 0f
+            light()
+            jump(140f)
+            burst(P_SPARKLE, 4)
+            say("Unlocked! Back to normal 🔓✨", 1.8f)
+            return
+        }
         PetSoundEngine.play(petKind, PetSoundEvent.TAP)
         if (bubbleTrapped) {
             bubbleTrapped = false
@@ -2276,6 +2357,7 @@ internal class PetSim(d0: Float) {
         touched()
         held = true
         heldTime = 0f
+        edgeHoldAccumS = 0f
         vx = 0f
         vy = 0f
         if (trick != Trick.NONE) endTrick()

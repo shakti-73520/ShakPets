@@ -92,15 +92,26 @@ internal abstract class PetArt(val d: Float) {
     open fun onRemote(s: PetSim, what: String, ms: Long): Boolean = false
     /** The window over other apps, px around the body center: left, top, right, bottom. */
     open fun windowFrame(s: PetSim, out: FloatArray) {
-        val scale = kotlin.math.max(1f, s.chaosScale) *
+        val scale = kotlin.math.max(1f, s.renderScale) *
             if (s.superAuraIntensity > 0.08f || s.bubbleTrapped) 1.18f else 1f
-        out[0] = -1.7f * r * scale
-        out[1] = -2.9f * r * scale
-        out[2] = 1.7f * r * scale
-        out[3] = 1.6f * r * scale
+        val rotated = kotlin.math.abs(s.climbRot.v) > 20f || kotlin.math.abs(s.spin) > 10f
+        val horiz = if (rotated) 2.35f else 1.80f
+        val top = if (rotated) -2.45f else -2.85f
+        val bot = if (rotated) 2.35f else 1.65f
+        out[0] = -horiz * r * scale
+        out[1] = top * r * scale
+        out[2] = horiz * r * scale
+        out[3] = bot * r * scale
     }
-    /** Where a touch counts (px around the body center, as [windowFrame]); false: anywhere in the window. */
-    open fun hitFrame(s: PetSim, out: FloatArray): Boolean = false
+    /** Where a touch counts (px around the body center, as [windowFrame]); keeps taps behind tails/padding passing through. */
+    open fun hitFrame(s: PetSim, out: FloatArray): Boolean {
+        val scale = kotlin.math.max(0.5f, s.renderScale)
+        out[0] = -1.08f * r * scale
+        out[1] = -1.35f * r * scale
+        out[2] = 1.08f * r * scale
+        out[3] = 1.08f * r * scale
+        return true
+    }
 
     val outlineStroke = Stroke(width = 2.2f * d, join = StrokeJoin.Round)
     val thinStroke = Stroke(width = 1.3f * d, cap = StrokeCap.Round)
@@ -317,8 +328,8 @@ internal fun DrawScope.drawPet(s: PetSim, a: PetArt, particles: Boolean = true) 
     }
 
     val sq = (s.squash.v * a.squashScale).coerceIn(-0.35f, 0.35f)
-    val sx = (1f + sq) * (1f - breathe * 0.5f) * s.chaosScale
-    val sy = (1f - sq) * (1f + breathe) * s.chaosScale
+    val sx = (1f + sq) * (1f - breathe * 0.5f) * s.renderScale
+    val sy = (1f - sq) * (1f + breathe) * s.renderScale
     val flipTurn = if ((s.trick == Trick.BATHROOM_PEE || s.trick == Trick.BATHROOM_POOP) && s.bathroomPhase in 3..4) {
         -s.facing() * 14f
     } else 0f

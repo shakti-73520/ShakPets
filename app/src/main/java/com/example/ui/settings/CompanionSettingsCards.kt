@@ -1049,6 +1049,13 @@ internal fun QuickToolsAndPermissionsCard(
             checked = c.quickToolsEnabled,
             onCheckedChange = { v -> onUpdate { it.copy(companion = it.companion.copy(quickToolsEnabled = v)) } }
         )
+        Spacer(Modifier.height(8.dp))
+        PetSwitchRow(
+            title = "Smart Floating Clipboard Pill",
+            subtitle = "Holds a quick-paste pill beside the pet when links, phone numbers, emails, or addresses are copied.",
+            checked = c.smartClipboardEnabled,
+            onCheckedChange = { v -> onUpdate { it.copy(companion = it.companion.copy(smartClipboardEnabled = v)) } }
+        )
         Spacer(Modifier.height(10.dp))
         Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             TactilePillButton(

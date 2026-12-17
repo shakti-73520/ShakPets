@@ -143,7 +143,7 @@ internal class ChaosEngineController {
     private fun step() {
         val s = sim ?: return
         val cfg = PetPreferences.settings.value.companion.chaos
-        if (!cfg.enabled || !screenOn) {
+        if (!cfg.enabled || !screenOn || s.videoMode || s.inMiniGame) {
             if (_overlayState.value.hasVisuals) _overlayState.value = ChaosOverlayState()
             return
         }
@@ -392,6 +392,7 @@ internal class ChaosEngineController {
 
     fun triggerPower(kind: ChaosPowerKind, force: Boolean = false) {
         val s = sim ?: return
+        if (s.videoMode || s.inMiniGame) return
         val cfg = PetPreferences.settings.value.companion.chaos
         if (!force && !cfg.enabled) return
         s.poke()

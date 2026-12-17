@@ -59,6 +59,14 @@ class MediaAndNotifHandler(
 
     private val activeControllers = mutableListOf<Pair<MediaController, MediaController.Callback>>()
     private val pendingByPackage = linkedMapOf<String, PendingAppNotification>()
+    private val _musicQuickState = kotlinx.coroutines.flow.MutableStateFlow(MusicQuickControlState())
+    val musicQuickState: kotlinx.coroutines.flow.StateFlow<MusicQuickControlState> = _musicQuickState
+
+    data class MusicQuickControlState(
+        val visible: Boolean = false,
+        val isPlaying: Boolean = false,
+        val title: String? = null
+    )
     private var positionSyncScheduled = false
     private val positionSyncRunnable = object : Runnable {
         override fun run() {
@@ -289,13 +297,74 @@ class MediaAndNotifHandler(
                     usingMediaSession = true,
                     trackQuery = query
                 )
+                _musicQuickState.value = if (isMusicOnlyApp(active.packageName)) {
+                    MusicQuickControlState(visible = true, isPlaying = true, title = label)
+                } else {
+                    MusicQuickControlState(visible = false)
+                }
             } else {
                 updateMediaPlaying(false, usingMediaSession = true)
+                val pausedMusic = activeControllers.firstOrNull { (ctrl, _) ->
+                    ctrl.playbackState?.state == PlaybackState.STATE_PAUSED && isMusicOnlyApp(ctrl.packageName)
+                }?.first
+                _musicQuickState.value = if (pausedMusic != null) {
+                    val t = pausedMusic.metadata?.getString(MediaMetadata.METADATA_KEY_TITLE)
+                    MusicQuickControlState(visible = false, isPlaying = false, title = t)
+                } else {
+                    MusicQuickControlState(visible = false)
+                }
             }
         } else {
             val am = context.getSystemService(Context.AUDIO_SERVICE) as? AudioManager
-            updateMediaPlaying(am?.isMusicActive == true, usingMediaSession = false)
+            val active = am?.isMusicActive == true
+            updateMediaPlaying(active, usingMediaSession = false)
+            _musicQuickState.value = MusicQuickControlState(visible = active, isPlaying = active)
         }
+    }
+
+    private fun isMusicOnlyApp(pkg: String?): Boolean {
+        if (pkg.isNullOrBlank()) return true
+        val lower = pkg.lowercase()
+        val videoHints = listOf(
+            "youtube", "netflix", "primevideo", "amazon.avod", "hotstar", "disney",
+            "mxtech", "vlc", "tiktok", "musically", "instagram", "twitch",
+            "bilibili", "jiocinema", "sonyliv", "zee5", "vimeo", "video", "gallery"
+        )
+        return videoHints.none { it in lower }
+    }
+
+    fun toggleExternalMusicPlayPause() {
+        val ctrl = activeControllers.firstOrNull { (c, _) ->
+            val st = c.playbackState?.state
+            (st == PlaybackState.STATE_PLAYING || st == PlaybackState.STATE_PAUSED) && isMusicOnlyApp(c.packageName)
+        }?.first
+        if (ctrl != null) {
+            if (ctrl.playbackState?.state == PlaybackState.STATE_PLAYING) {
+                ctrl.transportControls.pause()
+            } else {
+                ctrl.transportControls.play()
+            }
+            return
+        }
+        dispatchMediaKey(android.view.KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE)
+    }
+
+    fun skipExternalMusicNext() {
+        val ctrl = activeControllers.firstOrNull { (c, _) ->
+            c.playbackState?.state == PlaybackState.STATE_PLAYING && isMusicOnlyApp(c.packageName)
+        }?.first
+        if (ctrl != null) {
+            ctrl.transportControls.skipToNext()
+            return
+        }
+        dispatchMediaKey(android.view.KeyEvent.KEYCODE_MEDIA_NEXT)
+    }
+
+    private fun dispatchMediaKey(keyCode: Int) {
+        val am = context.getSystemService(Context.AUDIO_SERVICE) as? AudioManager ?: return
+        val now = SystemClock.uptimeMillis()
+        am.dispatchMediaKeyEvent(android.view.KeyEvent(now, now, android.view.KeyEvent.ACTION_DOWN, keyCode, 0))
+        am.dispatchMediaKeyEvent(android.view.KeyEvent(now, now, android.view.KeyEvent.ACTION_UP, keyCode, 0))
     }
 
     internal fun updateMediaPlaying(
@@ -358,7 +427,8 @@ class MediaAndNotifHandler(
 
     fun onNotificationPostedFromListener(
         packageName: String,
-        contentIntent: android.app.PendingIntent?
+        contentIntent: android.app.PendingIntent?,
+        otpCode: String? = null
     ) {
         if (!started) return
         if (packageName == context.packageName) return
@@ -370,16 +440,23 @@ class MediaAndNotifHandler(
         val existing = pendingByPackage[packageName]
         val nextCount = ((existing?.count ?: 0) + 1).coerceAtMost(99)
         val pickedIntent = selectPreferredContentIntent(contentIntent, existing?.contentIntent)
+        val nowMs = System.currentTimeMillis()
+        val pickedOtp = otpCode ?: existing?.otpCode?.takeIf { nowMs - existing.postedAtMs < 90_000L }
         pendingByPackage[packageName] = PendingAppNotification(
             packageName = packageName,
             appLabel = label,
             count = nextCount,
-            postedAtMs = System.currentTimeMillis(),
-            contentIntent = pickedIntent
+            postedAtMs = nowMs,
+            contentIntent = pickedIntent,
+            otpCode = pickedOtp
         )
         onPendingNotifsChanged(pendingByPackage.values.toList())
 
-        val msg = if (c.notifQuietMode) null else "$label alert!"
+        val msg = when {
+            c.notifQuietMode -> null
+            !pickedOtp.isNullOrBlank() -> "$label OTP: $pickedOtp 🔑"
+            else -> "$label alert!"
+        }
         reactionController.dispatch(
             ReactionSpec(
                 eventType = CompanionEventType.NOTIFICATION_ATTENTION,

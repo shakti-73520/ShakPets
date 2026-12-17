@@ -42,9 +42,15 @@ import androidx.compose.animation.fadeOut
 import androidx.compose.animation.scaleIn
 import androidx.compose.animation.scaleOut
 import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.detectDragGestures
+import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.runtime.Composable
@@ -65,6 +71,7 @@ import androidx.compose.ui.graphics.drawscope.withTransform
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.nativeCanvas
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.Layout
 import androidx.compose.ui.layout.layoutId
 import androidx.compose.ui.layout.onSizeChanged
@@ -75,6 +82,7 @@ import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.unit.Constraints
 import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleOwner
 import androidx.lifecycle.LifecycleRegistry
@@ -155,14 +163,21 @@ internal class PetOverlayManager(
     private var stageWin: Win? = null
     private var menuWin: Win? = null
     private var notifWin: Win? = null
+    private var clipboardWin: Win? = null
+    private var musicControlsWin: Win? = null
+    private var miniGameWin: Win? = null
     private val messWins = mutableListOf<Pair<String, Win>>()
     private var atmosphereJob: Job? = null
     private var settingsJob: Job? = null
     private var packsJob: Job? = null
     private var notifsJob: Job? = null
+    private var clipJob: Job? = null
+    private var musicCtrlJob: Job? = null
+    private var miniGameJob: Job? = null
     private var messJob: Job? = null
     private var toyJob: Job? = null
     private var chaosJob: Job? = null
+    private var keyboardJob: Job? = null
     private var opWatch: AppOpsManager.OnOpChangedListener? = null
     private var configCallbacks: ComponentCallbacks? = null
 
@@ -226,13 +241,21 @@ internal class PetOverlayManager(
         var stageY = 0
         var menuSize = IntSize.Zero
         var notifSize = IntSize.Zero
+        var clipSize = IntSize.Zero
+        var musicCtrlSize = IntSize.Zero
         var pendingNotifs by mutableStateOf<List<PendingAppNotification>>(emptyList())
+        var activeClip by mutableStateOf<com.example.companion.tools.ClipboardBasketItem?>(null)
+        var musicMicroVisible by mutableStateOf(false)
+        var musicMicroPlaying by mutableStateOf(false)
+        var musicMicroLocal by mutableStateOf(false)
         var hideJob: Job? = null
         var stageHideJob: Job? = null
         var lastSavedFx = -1f
         var lastSavedFy = -1f
         var lastSaveAt = 0L
         var lastPeeOverlayActive = false
+        var keyboardInsetPx = 0
+        var displayBottomPx = 0
 
         init {
             recomputeStageSize()
@@ -393,6 +416,36 @@ internal class PetOverlayManager(
                 syncNotifWindow(ses)
             }
         }
+        clipJob = newScope.launch {
+            PetEventManager.smartClipboard?.activePill?.collect { item ->
+                ses.activeClip = item
+                syncClipboardWindow(ses)
+            }
+        }
+        musicCtrlJob = newScope.launch {
+            val extFlow = PetEventManager.mediaAndNotifHandler?.musicQuickState
+                ?: kotlinx.coroutines.flow.MutableStateFlow(com.example.companion.MediaAndNotifHandler.MusicQuickControlState())
+            val locFlow = PetEventManager.localMusicController?.state
+                ?: kotlinx.coroutines.flow.MutableStateFlow(com.example.companion.music.LocalMusicState())
+            kotlinx.coroutines.flow.combine(extFlow, locFlow) { ext, loc ->
+                val useLocal = loc.currentTrack != null
+                Triple(
+                    useLocal || ext.visible,
+                    if (useLocal) loc.isPlaying else ext.isPlaying,
+                    useLocal
+                )
+            }.collect { (vis, playing, isLocal) ->
+                ses.musicMicroVisible = vis
+                ses.musicMicroPlaying = playing
+                ses.musicMicroLocal = isLocal
+                syncMusicControlsWindow(ses)
+            }
+        }
+        miniGameJob = newScope.launch {
+            PetEventManager.miniGameController.state.collect { mg ->
+                syncMiniGameWindow(ses, mg.active)
+            }
+        }
         messJob = newScope.launch {
             PetEventManager.livingRuntimeFlow(appContext).collect { livingState ->
                 syncMessWindows(ses, livingState.activeMesses)
@@ -415,6 +468,24 @@ internal class PetOverlayManager(
                 syncAtmosphereWindow(ses, PetEventManager.atmosphereStateFlow(appContext).value)
             }
         }
+        ses.displayBottomPx = fullDisplayBottom(windowManager, ses.area)
+        if (Build.VERSION.SDK_INT >= 30) {
+            atmosphereWin?.view?.setOnApplyWindowInsetsListener { v, insets ->
+                val imeBottom = insets.getInsets(WindowInsets.Type.ime()).bottom
+                val navBar = (ses.displayBottomPx - ses.area.bottom).coerceAtLeast(0)
+                val inset = (imeBottom - navBar).coerceAtLeast(0)
+                val minKb = (48f * ses.density).roundToInt()
+                applyKeyboardBounds(ses, if (inset >= minKb) inset else 0)
+                v.onApplyWindowInsets(insets)
+            }
+        }
+        keyboardJob = newScope.launch {
+            while (isActive) {
+                val inset = detectKeyboardInsetPx(ses, windowManager)
+                applyKeyboardBounds(ses, inset)
+                delay(260L)
+            }
+        }
         return true
     }
 
@@ -429,12 +500,20 @@ internal class PetOverlayManager(
         packsJob = null
         notifsJob?.cancel()
         notifsJob = null
+        clipJob?.cancel()
+        clipJob = null
+        musicCtrlJob?.cancel()
+        musicCtrlJob = null
+        miniGameJob?.cancel()
+        miniGameJob = null
         messJob?.cancel()
         messJob = null
         toyJob?.cancel()
         toyJob = null
         chaosJob?.cancel()
         chaosJob = null
+        keyboardJob?.cancel()
+        keyboardJob = null
         PetEventManager.stop()
         val ses = session
         if (ses != null) {
@@ -446,6 +525,9 @@ internal class PetOverlayManager(
         messWins.forEach { (_, w) -> remove(w) }
         messWins.clear()
         notifWin = remove(notifWin)
+        clipboardWin = remove(clipboardWin)
+        musicControlsWin = remove(musicControlsWin)
+        miniGameWin = remove(miniGameWin)
         menuWin = remove(menuWin)
         buddyWin = remove(buddyWin)
         buddyStageWin = remove(buddyStageWin)
@@ -496,17 +578,20 @@ internal class PetOverlayManager(
         val pair = screenArea(appContext, windowManager) ?: return
         ses.area = pair.first
         ses.screenW = pair.second
+        ses.displayBottomPx = fullDisplayBottom(windowManager, ses.area)
+        ses.keyboardInsetPx = detectKeyboardInsetPx(ses, windowManager)
+        val effH = effectiveBoundsH(ses)
         ses.sim.boundsW = ses.area.width().toFloat()
-        ses.sim.boundsH = ses.area.height().toFloat()
+        ses.sim.boundsH = effH
         ses.sim.x = fx * ses.sim.boundsW
-        ses.sim.y = fy * ses.sim.boundsH
+        ses.sim.y = (fy * ses.area.height().toFloat()).coerceAtMost(max(ses.sim.r * 1.9f, effH - ses.sim.r * 1.5f))
         ses.buddySim?.let { bs ->
             val bfx = (bs.x / oldW).coerceIn(0f, 1f)
             val bfy = (bs.y / oldH).coerceIn(0f, 1f)
             bs.boundsW = ses.area.width().toFloat()
-            bs.boundsH = ses.area.height().toFloat()
+            bs.boundsH = effH
             bs.x = bfx * bs.boundsW
-            bs.y = bfy * bs.boundsH
+            bs.y = (bfy * ses.area.height().toFloat()).coerceAtMost(max(bs.r * 1.9f, effH - bs.r * 1.5f))
             bs.poke()
         }
         ses.recomputeStageSize()
@@ -584,6 +669,8 @@ internal class PetOverlayManager(
         }
 
         syncNotifWindow(ses)
+        syncClipboardWindow(ses)
+        syncMusicControlsWindow(ses)
 
         val peeNow = s.trick == Trick.BATHROOM_PEE && s.streamIntensity > 0.01f
         if (peeNow != ses.lastPeeOverlayActive) {
@@ -603,9 +690,10 @@ internal class PetOverlayManager(
 
     private fun persistPosition(ses: Session) {
         val s = ses.sim
-        if (s.x < 0f || s.boundsW <= 0f || s.boundsH <= 0f) return
+        val fullH = ses.area.height().toFloat()
+        if (s.x < 0f || s.boundsW <= 0f || fullH <= 0f) return
         val fx = (s.x / s.boundsW).coerceIn(0f, 1f)
-        val fy = (s.y / s.boundsH).coerceIn(0f, 1f)
+        val fy = (s.y / fullH).coerceIn(0f, 1f)
         ses.lastSavedFx = fx
         ses.lastSavedFy = fy
         ses.lastSaveAt = SystemClock.uptimeMillis()
@@ -614,12 +702,13 @@ internal class PetOverlayManager(
 
     private fun maybePersistPosition(ses: Session) {
         val s = ses.sim
-        if (s.held || s.boundsW <= 0f || s.boundsH <= 0f || s.x < 0f) return
+        val fullH = ses.area.height().toFloat()
+        if (s.held || s.boundsW <= 0f || fullH <= 0f || s.x < 0f) return
         if (hypot(s.vx, s.vy) > 15f) return
         val now = SystemClock.uptimeMillis()
         if (now - ses.lastSaveAt < 1800L) return
         val fx = (s.x / s.boundsW).coerceIn(0f, 1f)
-        val fy = (s.y / s.boundsH).coerceIn(0f, 1f)
+        val fy = (s.y / fullH).coerceIn(0f, 1f)
         if (ses.lastSavedFx < 0f || abs(fx - ses.lastSavedFx) > 0.015f || abs(fy - ses.lastSavedFy) > 0.015f) {
             persistPosition(ses)
         }
@@ -664,7 +753,7 @@ internal class PetOverlayManager(
         val existingSim = ses.buddySim
         val buddySim = existingSim ?: PetSim(buddyD).apply {
             boundsW = ses.area.width().toFloat()
-            boundsH = ses.area.height().toFloat()
+            boundsH = effectiveBoundsH(ses)
             greet = false
             x = (ses.sim.x + ses.sim.r * 2.5f).coerceIn(r * 1.4f, max(r * 1.4f, boundsW - r * 1.4f))
             y = ses.sim.y.coerceIn(r * 2.0f, max(r * 2.0f, boundsH - r * 1.6f))
@@ -854,14 +943,25 @@ internal class PetOverlayManager(
         LaunchedEffect(s) { runPetLoop(s) }
         LaunchedEffect(s) { snapshotFlow { s.frame }.collect { follow(ses) } }
 
-        Canvas(
-            Modifier
-                .fillMaxSize()
-                .then(if (opacity < 0.99f) Modifier.graphicsLayer { alpha = opacity } else Modifier)
-        ) {
-            s.frame
-            translate(left = -ses.frame[0] - size.width / 2f, top = -ses.frame[1] - size.height / 2f) {
-                drawPet(s, art, particles = false)
+        Box(Modifier.fillMaxSize()) {
+            Canvas(
+                Modifier
+                    .fillMaxSize()
+                    .then(if (opacity < 0.99f) Modifier.graphicsLayer { alpha = opacity } else Modifier)
+            ) {
+                s.frame
+                translate(left = -ses.frame[0] - size.width / 2f, top = -ses.frame[1] - size.height / 2f) {
+                    drawPet(s, art, particles = false)
+                }
+            }
+            if (s.positionLocked) {
+                androidx.compose.material3.Text(
+                    text = "🔒",
+                    modifier = Modifier
+                        .align(androidx.compose.ui.Alignment.TopEnd)
+                        .padding(2.dp),
+                    fontSize = 15.sp
+                )
             }
         }
     }
@@ -1705,6 +1805,9 @@ internal class PetOverlayManager(
         val s = ses.sim
         val companion = ses.settings.companion
         val focusState by PetPreferences.focusState.collectAsState()
+        val quickNoteText by PetPreferences.quickNote.collectAsState()
+        val localMusicState by (PetEventManager.localMusicController?.state
+            ?: kotlinx.coroutines.flow.MutableStateFlow(com.example.companion.music.LocalMusicState())).collectAsState()
         val livingState by PetEventManager.livingRuntimeFlow(appContext).collectAsState()
         val quickTimer by (PetEventManager.focusHandler?.quickTimer
             ?: kotlinx.coroutines.flow.MutableStateFlow(com.example.companion.FocusEventHandler.QuickTimerState())).collectAsState()
@@ -1812,6 +1915,175 @@ internal class PetOverlayManager(
                                 Intent(Intent.ACTION_POWER_USAGE_SUMMARY).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
                             )
                         }
+                    },
+                    positionLocked = s.positionLocked,
+                    onToggleLock = {
+                        s.positionLocked = !s.positionLocked
+                        s.menuOpen = false
+                        s.light()
+                        s.say(if (s.positionLocked) "Position locked 🔒" else "Unlocked! 🔓", 1.8f)
+                        s.poke()
+                    },
+                    videoMode = s.videoMode,
+                    onToggleVideoMode = {
+                        val next = !s.videoMode
+                        s.videoMode = next
+                        ses.buddySim?.videoMode = next
+                        s.menuOpen = false
+                        s.light()
+                        if (next) {
+                            s.speechVisible = false
+                            s.endTrick()
+                            s.vx = 0f
+                            s.vy = 0f
+                            // Perch quietly in the nearest corner
+                            if (s.boundsW > 0f && s.boundsH > 0f) {
+                                s.x = if (s.x < s.boundsW * 0.5f) s.r * 1.15f else (s.boundsW - s.r * 1.15f)
+                                s.y = if (s.y < s.boundsH * 0.5f) s.r * 1.6f else (s.boundsH - s.r * 1.2f)
+                            }
+                        } else {
+                            s.jump(140f)
+                            s.say("Video mode off! Back to normal 🎬✨", 1.8f)
+                        }
+                        s.poke()
+                    },
+                    onClimbEdge = {
+                        s.positionLocked = false
+                        s.menuOpen = false
+                        s.startTrick(Trick.CLIMB_EDGE)
+                        s.poke()
+                    },
+                    onRoam = {
+                        s.positionLocked = false
+                        s.menuOpen = false
+                        s.startTrick(Trick.WANDER)
+                        s.poke()
+                    },
+                    onSpin = {
+                        s.menuOpen = false
+                        s.startTrick(Trick.SPIN)
+                        s.poke()
+                    },
+                    onWave = {
+                        s.menuOpen = false
+                        s.startTrick(Trick.WAVE)
+                        s.poke()
+                    },
+                    onGroom = {
+                        s.menuOpen = false
+                        s.startTrick(Trick.GROOM)
+                        s.poke()
+                    },
+                    onStretch = {
+                        s.menuOpen = false
+                        s.startTrick(Trick.STRETCH)
+                        s.poke()
+                    },
+                    onTriggerBuddy = { act ->
+                        s.positionLocked = false
+                        s.menuOpen = false
+                        if (!ses.settings.companion.buddy.enabled) {
+                            val cur = PetPreferences.settings.value
+                            PetPreferences.updateSettings(
+                                cur.copy(companion = cur.companion.copy(buddy = cur.companion.buddy.copy(enabled = true)))
+                            )
+                        }
+                        PetEventManager.triggerBuddyActivity(act)
+                        s.poke()
+                    },
+                    onTriggerChaos = { power ->
+                        s.menuOpen = false
+                        PetEventManager.chaosController.triggerPower(power, force = true)
+                        s.poke()
+                    },
+                    onStartMiniGame = { kind ->
+                        s.menuOpen = false
+                        PetEventManager.miniGameController.startGame(kind)
+                        s.poke()
+                    },
+                    onGrabClipboard = {
+                        scope?.launch {
+                            val m = menuWin
+                            if (m != null) {
+                                m.params.flags = m.params.flags and WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE.inv()
+                                update(m)
+                                delay(110L)
+                            }
+                            val grabbed = PetEventManager.smartClipboard?.captureCurrentClipboard(showPill = true)
+                            if (m != null) {
+                                m.params.flags = m.params.flags or WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE
+                                update(m)
+                            }
+                            s.menuOpen = false
+                            if (grabbed != null) {
+                                s.say("${grabbed.kind.emoji} ${grabbed.preview}", 2.0f)
+                            } else {
+                                s.say("Clipboard is empty! 📋", 1.8f)
+                            }
+                            s.poke()
+                        }
+                    },
+                    quickNoteText = quickNoteText,
+                    onQuickNoteChange = { text ->
+                        PetPreferences.saveQuickNote(text)
+                    },
+                    onCopyQuickNote = { text ->
+                        runCatching {
+                            val cm = appContext.getSystemService(Context.CLIPBOARD_SERVICE) as? android.content.ClipboardManager
+                            cm?.setPrimaryClip(android.content.ClipData.newPlainText("Quick Note", text))
+                            s.light()
+                            s.say("Note copied! 📋", 1.8f)
+                        }
+                    },
+                    onShareQuickNote = { text ->
+                        s.menuOpen = false
+                        runCatching {
+                            val sendIntent = Intent(Intent.ACTION_SEND).apply {
+                                type = "text/plain"
+                                putExtra(Intent.EXTRA_TEXT, text)
+                                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                            }
+                            val chooser = Intent.createChooser(sendIntent, "Share Quick Note").apply {
+                                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                            }
+                            appContext.startActivity(chooser)
+                        }
+                    },
+                    localMusicState = localMusicState,
+                    onOpenMusicBrowser = {
+                        PetEventManager.localMusicController?.refreshTracks()
+                    },
+                    onPlayLocalTrack = { track ->
+                        PetEventManager.localMusicController?.playTrack(track)
+                    },
+                    onToggleLocalMusic = {
+                        PetEventManager.localMusicController?.togglePlayPause()
+                    },
+                    onNextLocalMusic = {
+                        PetEventManager.localMusicController?.playNext()
+                    },
+                    onStopLocalMusic = {
+                        PetEventManager.localMusicController?.stop()
+                    },
+                    onOpenMusicPermission = {
+                        s.menuOpen = false
+                        openSettings()
+                    },
+                    onKeyboardFocusChanged = { open ->
+                        menuWin?.let { m ->
+                            val hadFlag = (m.params.flags and WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE) != 0
+                            if (open && hadFlag) {
+                                m.params.flags = m.params.flags and WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE.inv()
+                                m.params.softInputMode = WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE
+                                update(m)
+                            } else if (!open && !hadFlag) {
+                                m.params.flags = m.params.flags or WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE
+                                update(m)
+                            }
+                        }
+                    },
+                    onMenuInteraction = {
+                        s.keepMenuOpen(30f)
                     }
                 )
             }
@@ -1854,8 +2126,9 @@ internal class PetOverlayManager(
         } else {
             (ses.sim.x - ses.sim.r * 1.15f - w).roundToInt()
         }.coerceIn(pad, max(pad, ses.area.width() - w - pad))
+        val effH = effectiveBoundsH(ses).roundToInt()
         val targetY = (ses.sim.y - ses.sim.r * 1.3f - h * 0.4f).roundToInt()
-            .coerceIn(pad, max(pad, ses.area.height() - h - pad))
+            .coerceIn(pad, max(pad, effH - h - pad))
         val x = ses.area.left + targetX
         val y = ses.area.top + targetY
         if (x == p.x && y == p.y) return false
@@ -1882,6 +2155,707 @@ internal class PetOverlayManager(
                     showCountBadge = ses.settings.companion.notifShowCountBadge,
                     onOpenApp = { pkg ->
                         PetEventManager.mediaAndNotifHandler?.openPendingApp(pkg)
+                    },
+                    onCopyOtp = { _, otp ->
+                        runCatching {
+                            val cm = appContext.getSystemService(Context.CLIPBOARD_SERVICE) as? android.content.ClipboardManager
+                            cm?.setPrimaryClip(android.content.ClipData.newPlainText("OTP Code", otp))
+                            ses.sim.light()
+                            ses.sim.say("Copied $otp! 📋✨", 2.0f)
+                        }
+                    }
+                )
+            }
+        }
+    }
+
+    // ---- interactive mini-game overlay window (Compact Centered Floating Card) ----
+
+    private fun syncMiniGameWindow(ses: Session, active: Boolean) {
+        if (session !== ses) return
+        if (active) {
+            val mg = PetEventManager.miniGameController.state.value
+            val w = miniGameWin
+            if (w == null) {
+                val p = params(
+                    WindowManager.LayoutParams.WRAP_CONTENT,
+                    WindowManager.LayoutParams.WRAP_CONTENT,
+                    WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL
+                ).apply {
+                    title = "AntiGem mini-game"
+                }
+                placeMiniGameWindow(ses, mg, p)
+                miniGameWin = add(host(ses.owner, FrameLayout(appContext)) { MiniGameOverlay(ses) }, p)
+                // Keep floating pet window ABOVE the game arena so the pet is always 100% visible inside!
+                petWin = remove(petWin)
+                petWin = addPet(appContext, ses)
+            } else if (placeMiniGameWindow(ses, mg, w.params)) {
+                update(w)
+            }
+        } else {
+            miniGameWin = remove(miniGameWin)
+        }
+    }
+
+    private fun placeMiniGameWindow(
+        ses: Session,
+        mg: com.example.companion.games.MiniGameState,
+        p: WindowManager.LayoutParams
+    ): Boolean {
+        val targetX: Int
+        val targetY: Int
+        val targetW: Int
+        if (mg.kind == com.example.companion.games.MiniGameKind.TIC_TAC_TOE ||
+            mg.kind == com.example.companion.games.MiniGameKind.MEMORY_GRID
+        ) {
+            val approxW = (264f * ses.density).roundToInt()
+            val approxH = (340f * ses.density).roundToInt()
+            targetW = WindowManager.LayoutParams.WRAP_CONTENT
+            targetX = ses.area.left + ((ses.area.width() - approxW) / 2)
+            targetY = ses.area.top + ((ses.area.height() - approxH) * 0.54f).roundToInt()
+        } else {
+            targetW = ses.area.width()
+            targetX = ses.area.left
+            targetY = ses.area.top + mg.arenaTop.roundToInt()
+        }
+        if (p.x == targetX && p.y == targetY && p.width == targetW) return false
+        p.width = targetW
+        p.x = targetX
+        p.y = targetY
+        return true
+    }
+
+    @Composable
+    private fun MiniGameOverlay(ses: Session) {
+        val mg by PetEventManager.miniGameController.state.collectAsState()
+        if (!mg.active) return
+        val d = ses.density
+        val isActionStrip = mg.kind == com.example.companion.games.MiniGameKind.FLAPPY_PET ||
+            mg.kind == com.example.companion.games.MiniGameKind.PET_RUNNER
+        AntiGemPetTheme {
+            if (isActionStrip) {
+                val hDp = (mg.arenaHeight / d).coerceAtLeast(180f).dp
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(hDp)
+                        .background(androidx.compose.ui.graphics.Color(0x14101830))
+                ) {
+                    // Transparent interactive Canvas spanning the exact full arena
+                    Canvas(
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .pointerInput(mg.active, mg.gameOver, mg.kind) {
+                                detectTapGestures {
+                                    if (mg.kind == com.example.companion.games.MiniGameKind.FLAPPY_PET) {
+                                        PetEventManager.miniGameController.onFlappyFlap()
+                                    } else {
+                                        PetEventManager.miniGameController.onRunnerJump()
+                                    }
+                                }
+                            }
+                    ) {
+                        // Subtle translucent glass border
+                        drawRoundRect(
+                            color = androidx.compose.ui.graphics.Color.White.copy(alpha = 0.42f),
+                            cornerRadius = androidx.compose.ui.geometry.CornerRadius(20f * d, 20f * d),
+                            style = androidx.compose.ui.graphics.drawscope.Stroke(width = 1.6f * d)
+                        )
+                        if (mg.kind == com.example.companion.games.MiniGameKind.FLAPPY_PET) {
+                            for (pipe in mg.flappyPipes) {
+                                val px = pipe.x
+                                val pw = pipe.widthDp * d
+                                val topH = (pipe.gapCenterY - pipe.gapHalfH).coerceAtLeast(0f)
+                                val botY = pipe.gapCenterY + pipe.gapHalfH
+                                val botH = (size.height - botY).coerceAtLeast(0f)
+                                val lipH = 10f * d
+                                drawRect(
+                                    color = androidx.compose.ui.graphics.Color(0xFF00E676),
+                                    topLeft = androidx.compose.ui.geometry.Offset(px - pw * 0.5f, 0f),
+                                    size = androidx.compose.ui.geometry.Size(pw, topH)
+                                )
+                                drawRoundRect(
+                                    color = androidx.compose.ui.graphics.Color(0xFF00C853),
+                                    topLeft = androidx.compose.ui.geometry.Offset(px - pw * 0.58f, (topH - lipH).coerceAtLeast(0f)),
+                                    size = androidx.compose.ui.geometry.Size(pw * 1.16f, lipH),
+                                    cornerRadius = androidx.compose.ui.geometry.CornerRadius(4f * d, 4f * d)
+                                )
+                                drawRect(
+                                    color = androidx.compose.ui.graphics.Color(0xFF00E676),
+                                    topLeft = androidx.compose.ui.geometry.Offset(px - pw * 0.5f, botY),
+                                    size = androidx.compose.ui.geometry.Size(pw, botH)
+                                )
+                                drawRoundRect(
+                                    color = androidx.compose.ui.graphics.Color(0xFF00C853),
+                                    topLeft = androidx.compose.ui.geometry.Offset(px - pw * 0.58f, botY),
+                                    size = androidx.compose.ui.geometry.Size(pw * 1.16f, lipH),
+                                    cornerRadius = androidx.compose.ui.geometry.CornerRadius(4f * d, 4f * d)
+                                )
+                            }
+                        } else {
+                            val gy = mg.runnerGroundY
+                            drawLine(
+                                color = androidx.compose.ui.graphics.Color(0xFFFFD54F),
+                                start = androidx.compose.ui.geometry.Offset(0f, gy),
+                                end = androidx.compose.ui.geometry.Offset(size.width, gy),
+                                strokeWidth = 3f * d
+                            )
+                            val dashPeriod = 32f * d
+                            val shift = mg.runnerScrollPx % dashPeriod
+                            var gx = -shift
+                            while (gx < size.width) {
+                                drawLine(
+                                    color = androidx.compose.ui.graphics.Color.White.copy(alpha = 0.65f),
+                                    start = androidx.compose.ui.geometry.Offset(gx, gy + 9f * d),
+                                    end = androidx.compose.ui.geometry.Offset(gx + 14f * d, gy + 9f * d),
+                                    strokeWidth = 2f * d
+                                )
+                                gx += dashPeriod
+                            }
+                            for (ob in mg.runnerObstacles) {
+                                val ox = ob.x
+                                val ow = ob.widthDp * d
+                                val oh = ob.heightDp * d
+                                val obBot = if (ob.isFlying) gy - 42f * d else gy
+                                val obTop = obBot - oh
+                                if (ob.isFlying) {
+                                    drawOval(
+                                        color = androidx.compose.ui.graphics.Color(0xFFFF5252),
+                                        topLeft = androidx.compose.ui.geometry.Offset(ox - ow * 0.5f, obTop),
+                                        size = androidx.compose.ui.geometry.Size(ow, oh)
+                                    )
+                                } else {
+                                    drawRoundRect(
+                                        color = androidx.compose.ui.graphics.Color(0xFF00E676),
+                                        topLeft = androidx.compose.ui.geometry.Offset(ox - ow * 0.5f, obTop),
+                                        size = androidx.compose.ui.geometry.Size(ow, oh),
+                                        cornerRadius = androidx.compose.ui.geometry.CornerRadius(5f * d, 5f * d)
+                                    )
+                                }
+                            }
+                        }
+                    }
+
+                    // Top Draggable HUD Pill (drag vertically anywhere on screen)
+                    val hudShape = androidx.compose.foundation.shape.RoundedCornerShape(14.dp)
+                    androidx.compose.foundation.layout.Row(
+                        modifier = Modifier
+                            .align(androidx.compose.ui.Alignment.TopCenter)
+                            .padding(top = 6.dp)
+                            .background(androidx.compose.ui.graphics.Color(0xFF1A102E).copy(alpha = 0.80f), hudShape)
+                            .pointerInput(mg.kind) {
+                                detectDragGestures { _, dragAmount ->
+                                    PetEventManager.miniGameController.onArenaDrag(dragAmount.y)
+                                }
+                            }
+                            .padding(horizontal = 10.dp, vertical = 5.dp),
+                        verticalAlignment = androidx.compose.ui.Alignment.CenterVertically,
+                        horizontalArrangement = androidx.compose.foundation.layout.Arrangement.spacedBy(8.dp)
+                    ) {
+                        androidx.compose.material3.Text("⇅", color = androidx.compose.ui.graphics.Color(0xFFB39DDB), fontSize = 12.sp)
+                        androidx.compose.material3.Text(
+                            text = "${mg.kind.emoji} ${mg.streak} (Best ${mg.bestStreak})",
+                            color = androidx.compose.ui.graphics.Color.White,
+                            fontSize = 12.sp,
+                            fontWeight = androidx.compose.ui.text.font.FontWeight.Bold
+                        )
+                        androidx.compose.material3.Text(
+                            text = mg.statusText,
+                            color = androidx.compose.ui.graphics.Color(0xFFFFD54F),
+                            fontSize = 11.sp,
+                            fontWeight = androidx.compose.ui.text.font.FontWeight.SemiBold,
+                            maxLines = 1
+                        )
+                        Box(
+                            modifier = Modifier
+                                .clip(androidx.compose.foundation.shape.RoundedCornerShape(8.dp))
+                                .background(androidx.compose.ui.graphics.Color(0xFFFF5252))
+                                .clickable { PetEventManager.miniGameController.stopGame() }
+                                .padding(horizontal = 7.dp, vertical = 2.dp)
+                        ) {
+                            androidx.compose.material3.Text("✕", color = androidx.compose.ui.graphics.Color.White, fontSize = 11.sp, fontWeight = androidx.compose.ui.text.font.FontWeight.Bold)
+                        }
+                    }
+
+                    if (mg.gameOver) {
+                        Box(
+                            modifier = Modifier
+                                .align(androidx.compose.ui.Alignment.Center)
+                                .clip(androidx.compose.foundation.shape.RoundedCornerShape(14.dp))
+                                .background(androidx.compose.ui.graphics.Color(0xFF00E676))
+                                .clickable { PetEventManager.miniGameController.startGame(mg.kind) }
+                                .padding(horizontal = 16.dp, vertical = 8.dp)
+                        ) {
+                            androidx.compose.material3.Text(
+                                "Play Again 🔄",
+                                color = androidx.compose.ui.graphics.Color(0xFF102018),
+                                fontSize = 13.sp,
+                                fontWeight = androidx.compose.ui.text.font.FontWeight.ExtraBold
+                            )
+                        }
+                    }
+                }
+                return@AntiGemPetTheme
+            }
+
+            val cardShape = androidx.compose.foundation.shape.RoundedCornerShape(22.dp)
+            androidx.compose.foundation.layout.Column(
+                modifier = Modifier
+                    .background(androidx.compose.ui.graphics.Color(0xFF1A102E).copy(alpha = 0.94f), cardShape)
+                    .padding(10.dp),
+                horizontalAlignment = androidx.compose.ui.Alignment.CenterHorizontally,
+                verticalArrangement = androidx.compose.foundation.layout.Arrangement.spacedBy(8.dp)
+            ) {
+                // Compact HUD header
+                androidx.compose.foundation.layout.Row(
+                    verticalAlignment = androidx.compose.ui.Alignment.CenterVertically,
+                    horizontalArrangement = androidx.compose.foundation.layout.Arrangement.spacedBy(10.dp)
+                ) {
+                    androidx.compose.material3.Text(
+                        text = "${mg.kind.emoji} ${mg.kind.title}",
+                        color = androidx.compose.ui.graphics.Color(0xFFFFD54F),
+                        fontSize = 13.5.sp,
+                        fontWeight = androidx.compose.ui.text.font.FontWeight.ExtraBold
+                    )
+                    androidx.compose.material3.Text(
+                        text = if (mg.kind == com.example.companion.games.MiniGameKind.TIC_TAC_TOE) {
+                            "You ${mg.tttUserWins} - ${mg.tttPetWins} Pet"
+                        } else {
+                            "Score ${mg.streak} (Best ${mg.bestStreak})"
+                        },
+                        color = androidx.compose.ui.graphics.Color.White,
+                        fontSize = 12.sp,
+                        fontWeight = androidx.compose.ui.text.font.FontWeight.Bold
+                    )
+                    Box(
+                        modifier = Modifier
+                            .clip(androidx.compose.foundation.shape.RoundedCornerShape(10.dp))
+                            .background(androidx.compose.ui.graphics.Color(0xFFFF5252))
+                            .clickable { PetEventManager.miniGameController.stopGame() }
+                            .padding(horizontal = 8.dp, vertical = 4.dp)
+                    ) {
+                        androidx.compose.material3.Text("✕", color = androidx.compose.ui.graphics.Color.White, fontSize = 12.sp, fontWeight = androidx.compose.ui.text.font.FontWeight.Bold)
+                    }
+                }
+                androidx.compose.material3.Text(
+                    text = mg.statusText,
+                    color = androidx.compose.ui.graphics.Color(0xFFE1BEE7),
+                    fontSize = 11.5.sp,
+                    fontWeight = androidx.compose.ui.text.font.FontWeight.SemiBold
+                )
+
+                // Compact Interactive Arena / Board
+                when (mg.kind) {
+                    com.example.companion.games.MiniGameKind.TIC_TAC_TOE -> {
+                        androidx.compose.foundation.layout.Column(
+                            verticalArrangement = androidx.compose.foundation.layout.Arrangement.spacedBy(8.dp)
+                        ) {
+                            for (r in 0 until 3) {
+                                androidx.compose.foundation.layout.Row(
+                                    horizontalArrangement = androidx.compose.foundation.layout.Arrangement.spacedBy(8.dp)
+                                ) {
+                                    for (c in 0 until 3) {
+                                        val idx = r * 3 + c
+                                        val cell = mg.tttBoard.getOrElse(idx) { 0 }
+                                        val isWin = idx in mg.tttWinLine
+                                        val isPetHand = idx == mg.tttPetHandCell
+                                        val cellShape = androidx.compose.foundation.shape.RoundedCornerShape(14.dp)
+                                        Box(
+                                            modifier = Modifier
+                                                .size(70.dp)
+                                                .clip(cellShape)
+                                                .background(
+                                                    when {
+                                                        isWin -> androidx.compose.ui.graphics.Color(0xFF00E676).copy(alpha = 0.35f)
+                                                        isPetHand -> androidx.compose.ui.graphics.Color(0xFF7C4DFF).copy(alpha = 0.55f)
+                                                        else -> androidx.compose.ui.graphics.Color(0xFF2E1E4F)
+                                                    }
+                                                )
+                                                .clickable(enabled = cell == 0 && mg.tttUserTurn && !mg.gameOver) {
+                                                    PetEventManager.miniGameController.onTttCellTap(idx)
+                                                },
+                                            contentAlignment = androidx.compose.ui.Alignment.Center
+                                        ) {
+                                            when {
+                                                isPetHand -> androidx.compose.material3.Text("🐾", fontSize = 30.sp)
+                                                cell == 1 -> androidx.compose.material3.Text("❌", fontSize = 28.sp)
+                                                cell == 2 -> androidx.compose.material3.Text("⭕", fontSize = 28.sp)
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    com.example.companion.games.MiniGameKind.FLAPPY_PET -> {
+                        val wDp = (mg.arenaWidth / d).coerceAtLeast(240f).dp
+                        val hDp = (mg.arenaHeight / d).coerceAtLeast(180f).dp
+                        Canvas(
+                            modifier = Modifier
+                                .size(wDp, hDp)
+                                .clip(androidx.compose.foundation.shape.RoundedCornerShape(16.dp))
+                                .background(androidx.compose.ui.graphics.Color(0xFF102542))
+                                .pointerInput(mg.active, mg.gameOver) {
+                                    detectTapGestures {
+                                        PetEventManager.miniGameController.onFlappyFlap()
+                                    }
+                                }
+                        ) {
+                            for (pipe in mg.flappyPipes) {
+                                val px = pipe.x
+                                val pw = pipe.widthDp * d
+                                val topH = (pipe.gapCenterY - pipe.gapHalfH).coerceAtLeast(0f)
+                                val botY = pipe.gapCenterY + pipe.gapHalfH
+                                val botH = (size.height - botY).coerceAtLeast(0f)
+                                val lipH = 10f * d
+                                drawRect(
+                                    color = androidx.compose.ui.graphics.Color(0xFF00E676),
+                                    topLeft = androidx.compose.ui.geometry.Offset(px - pw * 0.5f, 0f),
+                                    size = androidx.compose.ui.geometry.Size(pw, topH)
+                                )
+                                drawRoundRect(
+                                    color = androidx.compose.ui.graphics.Color(0xFF00C853),
+                                    topLeft = androidx.compose.ui.geometry.Offset(px - pw * 0.58f, (topH - lipH).coerceAtLeast(0f)),
+                                    size = androidx.compose.ui.geometry.Size(pw * 1.16f, lipH),
+                                    cornerRadius = androidx.compose.ui.geometry.CornerRadius(4f * d, 4f * d)
+                                )
+                                drawRect(
+                                    color = androidx.compose.ui.graphics.Color(0xFF00E676),
+                                    topLeft = androidx.compose.ui.geometry.Offset(px - pw * 0.5f, botY),
+                                    size = androidx.compose.ui.geometry.Size(pw, botH)
+                                )
+                                drawRoundRect(
+                                    color = androidx.compose.ui.graphics.Color(0xFF00C853),
+                                    topLeft = androidx.compose.ui.geometry.Offset(px - pw * 0.58f, botY),
+                                    size = androidx.compose.ui.geometry.Size(pw * 1.16f, lipH),
+                                    cornerRadius = androidx.compose.ui.geometry.CornerRadius(4f * d, 4f * d)
+                                )
+                            }
+                        }
+                    }
+
+                    com.example.companion.games.MiniGameKind.PET_RUNNER -> {
+                        val wDp = (mg.arenaWidth / d).coerceAtLeast(240f).dp
+                        val hDp = (mg.arenaHeight / d).coerceAtLeast(160f).dp
+                        Canvas(
+                            modifier = Modifier
+                                .size(wDp, hDp)
+                                .clip(androidx.compose.foundation.shape.RoundedCornerShape(16.dp))
+                                .background(androidx.compose.ui.graphics.Color(0xFF1E1736))
+                                .pointerInput(mg.active, mg.gameOver) {
+                                    detectTapGestures {
+                                        PetEventManager.miniGameController.onRunnerJump()
+                                    }
+                                }
+                        ) {
+                            val gy = mg.runnerGroundY
+                            drawLine(
+                                color = androidx.compose.ui.graphics.Color(0xFFFFD54F),
+                                start = androidx.compose.ui.geometry.Offset(0f, gy),
+                                end = androidx.compose.ui.geometry.Offset(size.width, gy),
+                                strokeWidth = 3f * d
+                            )
+                            val dashPeriod = 32f * d
+                            val shift = mg.runnerScrollPx % dashPeriod
+                            var gx = -shift
+                            while (gx < size.width) {
+                                drawLine(
+                                    color = androidx.compose.ui.graphics.Color.White.copy(alpha = 0.45f),
+                                    start = androidx.compose.ui.geometry.Offset(gx, gy + 9f * d),
+                                    end = androidx.compose.ui.geometry.Offset(gx + 14f * d, gy + 9f * d),
+                                    strokeWidth = 2f * d
+                                )
+                                gx += dashPeriod
+                            }
+                            for (ob in mg.runnerObstacles) {
+                                val ox = ob.x
+                                val ow = ob.widthDp * d
+                                val oh = ob.heightDp * d
+                                val obBot = if (ob.isFlying) gy - 40f * d else gy
+                                val obTop = obBot - oh
+                                if (ob.isFlying) {
+                                    drawOval(
+                                        color = androidx.compose.ui.graphics.Color(0xFFFF5252),
+                                        topLeft = androidx.compose.ui.geometry.Offset(ox - ow * 0.5f, obTop),
+                                        size = androidx.compose.ui.geometry.Size(ow, oh)
+                                    )
+                                } else {
+                                    drawRoundRect(
+                                        color = androidx.compose.ui.graphics.Color(0xFF00E676),
+                                        topLeft = androidx.compose.ui.geometry.Offset(ox - ow * 0.5f, obTop),
+                                        size = androidx.compose.ui.geometry.Size(ow, oh),
+                                        cornerRadius = androidx.compose.ui.geometry.CornerRadius(5f * d, 5f * d)
+                                    )
+                                }
+                            }
+                        }
+                    }
+
+                    com.example.companion.games.MiniGameKind.MEMORY_GRID -> {
+                        if (mg.memPhase == com.example.companion.games.MemoryGridPhase.MEMORISE) {
+                            androidx.compose.foundation.layout.Row(
+                                verticalAlignment = androidx.compose.ui.Alignment.CenterVertically,
+                                horizontalArrangement = androidx.compose.foundation.layout.Arrangement.spacedBy(8.dp)
+                            ) {
+                                androidx.compose.material3.Text(
+                                    text = "Lv.${mg.memLevel}",
+                                    color = androidx.compose.ui.graphics.Color(0xFF80DEEA),
+                                    fontSize = 11.5.sp,
+                                    fontWeight = androidx.compose.ui.text.font.FontWeight.ExtraBold
+                                )
+                                Box(
+                                    modifier = Modifier
+                                        .clip(androidx.compose.foundation.shape.RoundedCornerShape(10.dp))
+                                        .background(androidx.compose.ui.graphics.Color(0xFFFFD54F))
+                                        .padding(horizontal = 10.dp, vertical = 2.dp)
+                                ) {
+                                    androidx.compose.material3.Text(
+                                        text = "${mg.memCountdownSec}",
+                                        color = androidx.compose.ui.graphics.Color(0xFF1A102E),
+                                        fontSize = 13.sp,
+                                        fontWeight = androidx.compose.ui.text.font.FontWeight.ExtraBold
+                                    )
+                                }
+                            }
+                        }
+                        androidx.compose.foundation.layout.Column(
+                            verticalArrangement = androidx.compose.foundation.layout.Arrangement.spacedBy(8.dp)
+                        ) {
+                            for (r in 0 until 3) {
+                                androidx.compose.foundation.layout.Row(
+                                    horizontalArrangement = androidx.compose.foundation.layout.Arrangement.spacedBy(8.dp)
+                                ) {
+                                    for (c in 0 until 3) {
+                                        val idx = r * 3 + c
+                                        val num = mg.memNumbers.getOrElse(idx) { 0 }
+                                        val isCorrect = idx == mg.memCorrectCell
+                                        val isSelected = idx == mg.memSelectedCell
+                                        val isMischief = mg.memPhase == com.example.companion.games.MemoryGridPhase.FIND &&
+                                            idx == mg.memMischiefCell
+                                        val showNumber = when (mg.memPhase) {
+                                            com.example.companion.games.MemoryGridPhase.MEMORISE -> true
+                                            com.example.companion.games.MemoryGridPhase.FIND -> false
+                                            com.example.companion.games.MemoryGridPhase.REVEALED -> true
+                                        }
+                                        val cellBg = when {
+                                            mg.memPhase == com.example.companion.games.MemoryGridPhase.REVEALED && isCorrect ->
+                                                androidx.compose.ui.graphics.Color(0xFF00E676).copy(alpha = 0.42f)
+                                            mg.memPhase == com.example.companion.games.MemoryGridPhase.REVEALED && isSelected && !mg.memWonRound ->
+                                                androidx.compose.ui.graphics.Color(0xFFFF5252).copy(alpha = 0.45f)
+                                            isMischief ->
+                                                androidx.compose.ui.graphics.Color(0xFF7C4DFF).copy(alpha = 0.42f)
+                                            else -> androidx.compose.ui.graphics.Color(0xFF2E1E4F)
+                                        }
+                                        val cellShape = androidx.compose.foundation.shape.RoundedCornerShape(14.dp)
+                                        Box(
+                                            modifier = Modifier
+                                                .size(70.dp)
+                                                .clip(cellShape)
+                                                .background(cellBg)
+                                                .clickable(enabled = mg.memPhase == com.example.companion.games.MemoryGridPhase.FIND) {
+                                                    PetEventManager.miniGameController.onMemoryCellTap(idx)
+                                                },
+                                            contentAlignment = androidx.compose.ui.Alignment.Center
+                                        ) {
+                                            when {
+                                                showNumber && num > 0 -> {
+                                                    val txtColor = when {
+                                                        mg.memPhase == com.example.companion.games.MemoryGridPhase.REVEALED && isCorrect ->
+                                                            androidx.compose.ui.graphics.Color(0xFF69F0AE)
+                                                        mg.memPhase == com.example.companion.games.MemoryGridPhase.REVEALED && isSelected && !mg.memWonRound ->
+                                                            androidx.compose.ui.graphics.Color(0xFFFF8A80)
+                                                        else -> androidx.compose.ui.graphics.Color.White
+                                                    }
+                                                    androidx.compose.material3.Text(
+                                                        text = "$num",
+                                                        color = txtColor,
+                                                        fontSize = 24.sp,
+                                                        fontWeight = androidx.compose.ui.text.font.FontWeight.ExtraBold
+                                                    )
+                                                }
+                                                isMischief -> {
+                                                    androidx.compose.material3.Text("👉", fontSize = 22.sp)
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    com.example.companion.games.MiniGameKind.NONE -> Unit
+                }
+
+                if (mg.gameOver) {
+                    Box(
+                        modifier = Modifier
+                            .clip(androidx.compose.foundation.shape.RoundedCornerShape(12.dp))
+                            .background(androidx.compose.ui.graphics.Color(0xFF00E676))
+                            .clickable { PetEventManager.miniGameController.startGame(mg.kind) }
+                            .padding(horizontal = 14.dp, vertical = 6.dp)
+                    ) {
+                        androidx.compose.material3.Text(
+                            "Play Again 🔄",
+                            color = androidx.compose.ui.graphics.Color(0xFF102018),
+                            fontSize = 12.5.sp,
+                            fontWeight = androidx.compose.ui.text.font.FontWeight.ExtraBold
+                        )
+                    }
+                }
+            }
+        }
+    }
+
+    // ---- music-only floating micro-controls (Play/Pause & Next) ----
+
+    private fun syncMusicControlsWindow(ses: Session) {
+        if (session !== ses) return
+        val show = ses.musicMicroVisible && !ses.sim.menuOpen && !ses.sim.videoMode
+        if (show) {
+            val w = musicControlsWin
+            if (w == null) musicControlsWin = addMusicCtrlWin(appContext, ses)
+            else if (placeMusicCtrlWin(ses, w.params)) update(w)
+        } else {
+            musicControlsWin = remove(musicControlsWin)
+        }
+    }
+
+    private fun addMusicCtrlWin(a: Context, ses: Session): Win? {
+        val p = params(
+            WindowManager.LayoutParams.WRAP_CONTENT,
+            WindowManager.LayoutParams.WRAP_CONTENT,
+            WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL
+        )
+        placeMusicCtrlWin(ses, p)
+        return add(host(ses.owner, FrameLayout(a)) { MusicCtrlContent(ses) }, p)
+    }
+
+    private fun placeMusicCtrlWin(ses: Session, p: WindowManager.LayoutParams): Boolean {
+        val w = if (ses.musicCtrlSize.width > 0) ses.musicCtrlSize.width else (78f * ses.density).roundToInt()
+        val h = if (ses.musicCtrlSize.height > 0) ses.musicCtrlSize.height else (38f * ses.density).roundToInt()
+        val pad = (6f * ses.density).roundToInt()
+        val preferLeft = ses.sim.x > ses.area.width() * 0.45f
+        val targetX = if (preferLeft) {
+            (ses.sim.x - ses.sim.r * 1.15f - w).roundToInt()
+        } else {
+            (ses.sim.x + ses.sim.r * 1.15f).roundToInt()
+        }.coerceIn(pad, max(pad, ses.area.width() - w - pad))
+        val effH = effectiveBoundsH(ses).roundToInt()
+        val targetY = (ses.sim.y - ses.sim.r * 0.6f).roundToInt()
+            .coerceIn(pad, max(pad, effH - h - pad))
+        val x = ses.area.left + targetX
+        val y = ses.area.top + targetY
+        if (x == p.x && y == p.y) return false
+        p.x = x
+        p.y = y
+        return true
+    }
+
+    @Composable
+    private fun MusicCtrlContent(ses: Session) {
+        AntiGemPetTheme {
+            androidx.compose.foundation.layout.Box(
+                Modifier.onSizeChanged { sz ->
+                    if (sz != ses.musicCtrlSize) {
+                        ses.musicCtrlSize = sz
+                        musicControlsWin?.let { w -> if (placeMusicCtrlWin(ses, w.params)) update(w) }
+                    }
+                }
+            ) {
+                com.example.pet.MusicMicroControlsPill(
+                    isPlaying = ses.musicMicroPlaying,
+                    onTogglePlayPause = {
+                        if (ses.musicMicroLocal) {
+                            PetEventManager.localMusicController?.togglePlayPause()
+                        } else {
+                            PetEventManager.mediaAndNotifHandler?.toggleExternalMusicPlayPause()
+                        }
+                    },
+                    onNext = {
+                        if (ses.musicMicroLocal) {
+                            PetEventManager.localMusicController?.playNext()
+                        } else {
+                            PetEventManager.mediaAndNotifHandler?.skipExternalMusicNext()
+                        }
+                    }
+                )
+            }
+        }
+    }
+
+    // ---- smart floating clipboard pill window ----
+
+    private fun syncClipboardWindow(ses: Session) {
+        if (session !== ses) return
+        val enabled = ses.settings.companion.smartClipboardEnabled
+        val show = enabled && ses.activeClip != null && !ses.sim.menuOpen
+        if (show) {
+            val c = clipboardWin
+            if (c == null) clipboardWin = addClipWin(appContext, ses)
+            else if (placeClipWin(ses, c.params)) update(c)
+        } else {
+            clipboardWin = remove(clipboardWin)
+        }
+    }
+
+    private fun addClipWin(a: Context, ses: Session): Win? {
+        val p = params(
+            WindowManager.LayoutParams.WRAP_CONTENT,
+            WindowManager.LayoutParams.WRAP_CONTENT,
+            WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL
+        )
+        placeClipWin(ses, p)
+        return add(host(ses.owner, FrameLayout(a)) { ClipContent(ses) }, p)
+    }
+
+    private fun placeClipWin(ses: Session, p: WindowManager.LayoutParams): Boolean {
+        val w = if (ses.clipSize.width > 0) ses.clipSize.width else (190f * ses.density).roundToInt()
+        val h = if (ses.clipSize.height > 0) ses.clipSize.height else (44f * ses.density).roundToInt()
+        val pad = (6f * ses.density).roundToInt()
+        val preferRight = ses.sim.x < ses.area.width() * 0.60f
+        val targetX = if (preferRight) {
+            (ses.sim.x + ses.sim.r * 1.15f).roundToInt()
+        } else {
+            (ses.sim.x - ses.sim.r * 1.15f - w).roundToInt()
+        }.coerceIn(pad, max(pad, ses.area.width() - w - pad))
+        val effH = effectiveBoundsH(ses).roundToInt()
+        val targetY = (ses.sim.y + ses.sim.r * 0.45f).roundToInt()
+            .coerceIn(pad, max(pad, effH - h - pad))
+        val x = ses.area.left + targetX
+        val y = ses.area.top + targetY
+        if (x == p.x && y == p.y) return false
+        p.x = x
+        p.y = y
+        return true
+    }
+
+    @Composable
+    private fun ClipContent(ses: Session) {
+        val item = ses.activeClip ?: return
+        AntiGemPetTheme {
+            androidx.compose.foundation.layout.Box(
+                Modifier.onSizeChanged { sz ->
+                    if (sz != ses.clipSize) {
+                        ses.clipSize = sz
+                        clipboardWin?.let { c -> if (placeClipWin(ses, c.params)) update(c) }
+                    }
+                }
+            ) {
+                com.example.pet.ClipboardFloatingPill(
+                    item = item,
+                    onPrimaryAction = {
+                        PetEventManager.smartClipboard?.performPrimaryAction(item)
+                        PetEventManager.smartClipboard?.dismissPill()
+                    },
+                    onCopy = {
+                        PetEventManager.smartClipboard?.copyToClipboard(item.text)
+                        ses.sim.light()
+                        ses.sim.say("Copied ${item.kind.emoji} ${item.preview}", 1.8f)
+                    },
+                    onDismiss = {
+                        PetEventManager.smartClipboard?.dismissPill()
                     }
                 )
             }
@@ -1953,6 +2927,57 @@ internal class PetOverlayManager(
     }
 
     // ---- window & lifecycle helpers ----
+
+    private fun fullDisplayBottom(w: WindowManager, area: Rect): Int = runCatching {
+        if (Build.VERSION.SDK_INT >= 30) {
+            w.maximumWindowMetrics.bounds.bottom
+        } else {
+            val real = DisplayMetrics()
+            @Suppress("DEPRECATION") w.defaultDisplay.getRealMetrics(real)
+            real.heightPixels
+        }
+    }.getOrElse { area.bottom }.coerceAtLeast(area.bottom)
+
+    private fun effectiveBoundsH(ses: Session): Float =
+        (ses.area.height() - ses.keyboardInsetPx).toFloat().coerceAtLeast(ses.sim.r * 4.2f)
+
+    @SuppressLint("PrivateApi")
+    private fun detectKeyboardInsetPx(ses: Session, w: WindowManager): Int {
+        var rawImePx = 0
+        if (Build.VERSION.SDK_INT >= 30) {
+            rawImePx = runCatching {
+                w.currentWindowMetrics.windowInsets.getInsets(WindowInsets.Type.ime()).bottom
+            }.getOrDefault(0)
+        }
+        val immPx = runCatching {
+            val imm = appContext.getSystemService(Context.INPUT_METHOD_SERVICE) as? android.view.inputmethod.InputMethodManager
+            val m = imm?.javaClass?.getMethod("getInputMethodWindowVisibleHeight")
+            (m?.invoke(imm) as? Int) ?: 0
+        }.getOrDefault(0)
+        rawImePx = max(rawImePx, immPx)
+        val navBar = (ses.displayBottomPx - ses.area.bottom).coerceAtLeast(0)
+        val inset = (rawImePx - navBar).coerceAtLeast(0)
+        val minKb = (48f * ses.density).roundToInt()
+        return if (inset >= minKb) inset else 0
+    }
+
+    private fun applyKeyboardBounds(ses: Session, insetPx: Int) {
+        if (session !== ses || insetPx == ses.keyboardInsetPx) return
+        ses.keyboardInsetPx = insetPx
+        val effH = effectiveBoundsH(ses)
+        listOfNotNull(ses.sim, ses.buddySim).forEach { sim ->
+            sim.boundsH = effH
+            val maxAllowedY = (effH - sim.r * 1.5f).coerceAtLeast(sim.r * 1.9f)
+            if (sim.y > maxAllowedY) {
+                sim.y = maxAllowedY
+                if (!sim.held) {
+                    sim.vy = min(sim.vy, -75f * sim.d)
+                    sim.jump(105f)
+                }
+                sim.poke()
+            }
+        }
+    }
 
     private fun screenArea(a: Context, w: WindowManager): Pair<Rect, Int>? {
         return runCatching {
@@ -2201,6 +3226,45 @@ internal class PetOverlayManager(
             copy.setLocation(e.rawX, e.rawY)
             t.addMovement(copy)
             copy.recycle()
+        }
+
+        override fun onAttachedToWindow() {
+            super.onAttachedToWindow()
+            attachTouchableRegionInsets()
+        }
+
+        private fun attachTouchableRegionInsets() {
+            runCatching {
+                val listenerClass = Class.forName("android.view.ViewTreeObserver\$OnComputeInternalInsetsListener")
+                val infoClass = Class.forName("android.view.ViewTreeObserver\$InternalInsetsInfo")
+                val setTouchableInsetsMethod = infoClass.getMethod("setTouchableInsets", Int::class.javaPrimitiveType)
+                val touchableRegionField = infoClass.getField("touchableRegion")
+                val insetsRegionConst = infoClass.getField("TOUCHABLE_INSETS_REGION").getInt(null)
+                val hitOut = FloatArray(4)
+
+                val proxy = java.lang.reflect.Proxy.newProxyInstance(
+                    listenerClass.classLoader,
+                    arrayOf(listenerClass)
+                ) { _, method, args ->
+                    if (method.name == "onComputeInternalInsets" && args != null && args.isNotEmpty()) {
+                        val info = args[0]
+                        val curArt = if (isBuddy) ses.buddyArt else ses.art
+                        val frameArr = if (isBuddy) ses.buddyFrame else ses.frame
+                        if (curArt != null && curArt.hitFrame(sim, hitOut)) {
+                            val region = touchableRegionField.get(info) as? android.graphics.Region
+                            val l = (hitOut[0] - frameArr[0]).roundToInt().coerceAtLeast(0)
+                            val t = (hitOut[1] - frameArr[1]).roundToInt().coerceAtLeast(0)
+                            val r = (hitOut[2] - frameArr[0]).roundToInt().coerceAtLeast(l + 1)
+                            val b = (hitOut[3] - frameArr[1]).roundToInt().coerceAtLeast(t + 1)
+                            region?.set(l, t, r, b)
+                            setTouchableInsetsMethod.invoke(info, insetsRegionConst)
+                        }
+                    }
+                    null
+                }
+                val addMethod = viewTreeObserver.javaClass.getMethod("addOnComputeInternalInsetsListener", listenerClass)
+                addMethod.invoke(viewTreeObserver, proxy)
+            }
         }
 
         override fun onDetachedFromWindow() {

@@ -108,7 +108,10 @@ data class CompanionSettings(
     val petSoundVolume: Float = 0.75f,
 
     // ---- Part 10: Chaos, Parkour, Arcade & Superpowers ----
-    val chaos: com.example.companion.chaos.ChaosSettings = com.example.companion.chaos.ChaosSettings()
+    val chaos: com.example.companion.chaos.ChaosSettings = com.example.companion.chaos.ChaosSettings(),
+
+    // ---- Part 11: Smart Floating Clipboard Basket ----
+    val smartClipboardEnabled: Boolean = true
 ) {
     fun toJson(): JSONObject = JSONObject().apply {
         put("batOn", batteryEnabled)
@@ -181,6 +184,7 @@ data class CompanionSettings(
         put("sndOn", petSoundsEnabled)
         put("sndVol", petSoundVolume.toDouble())
         put("chaos", chaos.toJson())
+        put("clip", smartClipboardEnabled)
     }
 
     companion object {
@@ -268,7 +272,8 @@ data class CompanionSettings(
                 buddy = com.example.companion.buddy.BuddySettings.fromJson(o.optJSONObject("buddy")),
                 petSoundsEnabled = o.optBoolean("sndOn", false),
                 petSoundVolume = o.optDouble("sndVol", 0.75).toFloat().coerceIn(0.1f, 1.0f),
-                chaos = com.example.companion.chaos.ChaosSettings.fromJson(o.optJSONObject("chaos"))
+                chaos = com.example.companion.chaos.ChaosSettings.fromJson(o.optJSONObject("chaos")),
+                smartClipboardEnabled = o.optBoolean("clip", true)
             )
         }
     }
@@ -323,7 +328,8 @@ data class PendingAppNotification(
     val appLabel: String,
     val count: Int,
     val postedAtMs: Long,
-    val contentIntent: PendingIntent? = null
+    val contentIntent: PendingIntent? = null,
+    val otpCode: String? = null
 )
 
 /**

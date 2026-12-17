@@ -5,11 +5,16 @@
  */
 package com.example.ui.settings
 
+import android.Manifest
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.net.Uri
 import android.os.Build
 import android.os.Environment
 import android.provider.Settings
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.core.content.ContextCompat
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -80,6 +85,16 @@ fun PermissionManagerScreen(
             if (Build.VERSION.SDK_INT >= 30) Environment.isExternalStorageManager() else true
         )
     }
+    var hasReadSms by remember {
+        mutableStateOf(
+            ContextCompat.checkSelfPermission(context, Manifest.permission.READ_SMS) == PackageManager.PERMISSION_GRANTED
+        )
+    }
+    val smsPermissionLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.RequestPermission()
+    ) { granted ->
+        hasReadSms = granted
+    }
 
     DisposableEffect(lifecycleOwner) {
         val observer = LifecycleEventObserver { _, event ->
@@ -87,6 +102,7 @@ fun PermissionManagerScreen(
                 hasUsageAccess = ReminderEventHandler.hasUsageStatsPermission(context)
                 hasNotifListener = MediaAndNotifHandler.hasNotificationListenerPermission(context)
                 hasAllFilesAccess = if (Build.VERSION.SDK_INT >= 30) Environment.isExternalStorageManager() else true
+                hasReadSms = ContextCompat.checkSelfPermission(context, Manifest.permission.READ_SMS) == PackageManager.PERMISSION_GRANTED
                 com.example.companion.PetEventManager.onPetSettingsUpdated()
             }
         }
@@ -219,11 +235,21 @@ fun PermissionManagerScreen(
                 PermissionRowCard(
                     icon = Icons.Outlined.NotificationsActive,
                     title = "Notification Access (Media & Selected App Alerts)",
-                    description = "Optional: detects exact MediaSession playback for music dancing and displays clickable app shortcut badges for apps you allowlist. Never reads message text.",
+                    description = "Optional: detects exact MediaSession playback for music dancing and displays clickable app shortcut badges & OTP codes for apps you allowlist.",
                     granted = hasNotifListener,
                     actionLabel = if (hasNotifListener) "Granted" else "Enable",
                     testTag = "perm_notif_listener_action",
                     onAction = ::openNotificationListenerSettings
+                )
+                Spacer(Modifier.height(10.dp))
+                PermissionRowCard(
+                    icon = Icons.Outlined.NotificationsActive,
+                    title = "Read SMS (Full-Body OTP Code Detection)",
+                    description = "Optional: reads the full SMS body when a Messages notification is shortened so 4/6/8-digit OTP verification codes are always caught and one-tap copied.",
+                    granted = hasReadSms,
+                    actionLabel = if (hasReadSms) "Granted" else "Allow",
+                    testTag = "perm_read_sms_action",
+                    onAction = { smsPermissionLauncher.launch(Manifest.permission.READ_SMS) }
                 )
                 if (Build.VERSION.SDK_INT >= 30) {
                     Spacer(Modifier.height(10.dp))

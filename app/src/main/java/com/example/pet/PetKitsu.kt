@@ -46,6 +46,17 @@ internal class KitsuArt(d: Float, palette: Int, private val tails: Int) : PetArt
     override val face = FaceSpec(eyeY = -0.14f, eyeW = 0.2f, eyeH = 0.24f, mouthY = 0.33f, mouthScale = 0.9f, cheekY = 0.14f, cheekDX = 0.62f, animalMouth = true, headTop = -1.05f, ink = ink)
     override val sparkleColor = Color(0xFFFFE9A8)
 
+    override fun windowFrame(s: PetSim, out: FloatArray) {
+        super.windowFrame(s, out)
+        if (tails >= 5) {
+            val scale = kotlin.math.max(1f, s.renderScale) *
+                if (s.superAuraIntensity > 0.08f || s.bubbleTrapped) 1.18f else 1f
+            val tailSpan = (2.15f + (tails - 5) * 0.09f) * r * scale
+            if (out[0] > -tailSpan) out[0] = -tailSpan
+            if (out[2] < tailSpan) out[2] = tailSpan
+        }
+    }
+
     private val furMid = fur[1]
     private val bodyBrush = Brush.verticalGradient(colors = fur, startY = -r, endY = r)
     private val tailStroke = Stroke(width = 1.5f * d)
