@@ -72,6 +72,7 @@ class MotionSignalProcessor {
     private var prevPitchForGyroFallback = 0f
     private var prevAngleTimestampMs = 0L
     private var autoPitchNeutralDeg = 0f
+    private var hasAutoPitchNeutral = false
 
     fun configureCapabilities(
         hasRotVec: Boolean,
@@ -90,12 +91,16 @@ class MotionSignalProcessor {
             displayRotation = rotation
             rotationSuppressUntilMs = nowMs + ORIENTATION_GUARD_MS
             autoPitchNeutralDeg = 0f
+            hasAutoPitchNeutral = false
         }
     }
 
     fun setCalibration(data: MotionCalibrationData) {
         calibration = data
-        if (data.calibrated) autoPitchNeutralDeg = 0f
+        if (data.calibrated) {
+            autoPitchNeutralDeg = 0f
+            hasAutoPitchNeutral = false
+        }
     }
 
     fun reset() {
@@ -107,6 +112,7 @@ class MotionSignalProcessor {
         prevPitchForGyroFallback = 0f
         prevAngleTimestampMs = 0L
         autoPitchNeutralDeg = 0f
+        hasAutoPitchNeutral = false
         current.apply {
             timestampMs = 0L
             pitchDeg = 0f
@@ -245,9 +251,9 @@ class MotionSignalProcessor {
         val nx = gx / norm
         val ny = gy / norm
         val nz = gz / norm
-        // When screen tilts left, gravity X becomes negative in standard portrait coordinates -> roll positive/negative consistently
+        // Positive roll = screen tilted right (gx < 0 because accelerometer/world+Z points left-up when tilted right)
         current.rollDeg = (atan2(-nx, sqrt(ny * ny + nz * nz)) * RAD_TO_DEG).coerceIn(-179f, 179f)
-        current.pitchDeg = (atan2(-ny, sqrt(nx * nx + nz * nz)) * RAD_TO_DEG).coerceIn(-89f, 89f)
+        current.pitchDeg = (atan2(ny, sqrt(nx * nx + nz * nz)) * RAD_TO_DEG).coerceIn(-89f, 89f)
         current.timestampMs = timestampMs
     }
 
@@ -281,18 +287,25 @@ class MotionSignalProcessor {
 
         if (calibration.calibrated) {
             autoPitchNeutralDeg = 0f
+            hasAutoPitchNeutral = false
         } else if (flatOnGround && current.gyroMag < 0.35f && current.linMag < 0.6f) {
             autoPitchNeutralDeg *= 0.85f
-            if (abs(autoPitchNeutralDeg) < 1.0f) autoPitchNeutralDeg = 0f
+            if (abs(autoPitchNeutralDeg) < 1.0f) {
+                autoPitchNeutralDeg = 0f
+                hasAutoPitchNeutral = false
+            }
         } else if (!flatOnGround &&
             !current.rotationSuppressed &&
-            current.pitchDeg < -22f &&
-            current.gravY > -5.0f &&
-            current.gyroMag < 0.35f &&
-            current.linMag < 0.6f
+            current.gravY > -5.0f
         ) {
-            autoPitchNeutralDeg = (autoPitchNeutralDeg + (current.pitchDeg - autoPitchNeutralDeg) * 0.03f)
-                .coerceIn(-75f, 0f)
+            // Snap immediately on first upright/angled sample so pet never falls to bottom edge while held facing user.
+            if (!hasAutoPitchNeutral) {
+                autoPitchNeutralDeg = current.pitchDeg.coerceIn(-75f, 85f)
+                hasAutoPitchNeutral = true
+            } else if (current.gyroMag < 0.30f && current.linMag < 0.55f) {
+                autoPitchNeutralDeg = (autoPitchNeutralDeg + (current.pitchDeg - autoPitchNeutralDeg) * 0.04f)
+                    .coerceIn(-75f, 85f)
+            }
         }
 
         val refRoll = if (calibration.calibrated) calibration.refRollDeg else 0f
@@ -321,16 +334,16 @@ class MotionSignalProcessor {
     }
 
     private fun remapX(x: Float, y: Float): Float = when (displayRotation) {
-        Surface.ROTATION_90 -> -y
+        Surface.ROTATION_90 -> y
         Surface.ROTATION_180 -> -x
-        Surface.ROTATION_270 -> y
+        Surface.ROTATION_270 -> -y
         else -> x
     }
 
     private fun remapY(x: Float, y: Float): Float = when (displayRotation) {
-        Surface.ROTATION_90 -> x
+        Surface.ROTATION_90 -> -x
         Surface.ROTATION_180 -> -y
-        Surface.ROTATION_270 -> -x
+        Surface.ROTATION_270 -> x
         else -> y
     }
 

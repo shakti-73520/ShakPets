@@ -393,6 +393,61 @@ class GroqAiService(
         return offlinePick
     }
 
+    suspend fun directTwoPets(
+        primaryName: String,
+        buddyName: String,
+        timeOfDay: String,
+        batteryPct: Int
+    ): BuddyAiDirective? {
+        val groq = PetPreferences.settings.value.companion.groq
+        if (!groq.enabled || !groq.hasKey || !groq.buddyDirectorEnabled) return null
+        if (groq.avoidBatterySaver && PetPreferences.settings.value.power == com.example.pet.PetPower.SAVER) return null
+
+        val key = groq.apiKey.filterNot { it.isWhitespace() }
+        if (key.isEmpty()) return null
+        val model = groq.modelId.trim().ifBlank { GroqModel.LLAMA_3_1_8B_INSTANT.id }
+
+        val sysPrompt = "You direct two cute floating pocket pets ($primaryName and $buddyName) on an Android screen. " +
+            "Tone: ${groq.tone.styleHint} " +
+            "Pick ONE fun activity from: TALK, PLAY_FOOTBALL, PLAY_CATCH, PLAY_YARN, RACE, DANCE, PLAY_FIGHT, LOVE_HIGH_FIVE, CLIMB_TOGETHER, SHARE_TREAT. " +
+            "Reply ONLY with valid JSON: {\"action\":\"...\",\"p\":\"short line <=9 words\",\"b\":\"short reply <=9 words\"}."
+        val userPrompt = "Time: $timeOfDay, battery: ${if (batteryPct in 0..100) "$batteryPct%" else "unknown"}. Choose what both pets should do next!"
+
+        val raw = withContext(ioDispatcher) {
+            runCatching { executeChatRequest(key, model, sysPrompt, userPrompt).first }.getOrNull()
+        } ?: return null
+
+        return parseBuddyDirective(raw)
+    }
+
+    private fun parseBuddyDirective(raw: String): BuddyAiDirective? = runCatching {
+        val cleaned = raw.trim()
+            .removePrefix("```json")
+            .removePrefix("```")
+            .removeSuffix("```")
+            .trim()
+        val start = cleaned.indexOf('{')
+        val end = cleaned.lastIndexOf('}')
+        if (start < 0 || end <= start) return null
+        val obj = JSONObject(cleaned.substring(start, end + 1))
+        val actStr = obj.optString("action", "TALK").uppercase().trim()
+        val action = when (actStr) {
+            "PLAY_FOOTBALL", "FOOTBALL" -> com.example.companion.buddy.BuddyInteractionType.PLAYING_FOOTBALL
+            "PLAY_CATCH", "CATCH" -> com.example.companion.buddy.BuddyInteractionType.PLAYING_CATCH
+            "PLAY_YARN", "YARN" -> com.example.companion.buddy.BuddyInteractionType.PLAYING_YARN
+            "RACE" -> com.example.companion.buddy.BuddyInteractionType.RACING
+            "DANCE", "DANCE_TOGETHER" -> com.example.companion.buddy.BuddyInteractionType.DANCING_TOGETHER
+            "PLAY_FIGHT", "FIGHT" -> com.example.companion.buddy.BuddyInteractionType.PLAY_FIGHTING
+            "LOVE_HIGH_FIVE", "LOVE" -> com.example.companion.buddy.BuddyInteractionType.LOVING_HIGH_FIVE
+            "CLIMB_TOGETHER", "CLIMB" -> com.example.companion.buddy.BuddyInteractionType.WALKING_CLIMBING_TOGETHER
+            "SHARE_TREAT", "TREAT" -> com.example.companion.buddy.BuddyInteractionType.SHARING_TREAT
+            else -> com.example.companion.buddy.BuddyInteractionType.TALKING
+        }
+        val pLine = obj.optString("p", "").trim().take(64).ifBlank { null }
+        val bLine = obj.optString("b", "").trim().take(64).ifBlank { null }
+        BuddyAiDirective(action = action, primaryLine = pLine, buddyLine = bLine)
+    }.getOrNull()
+
     private suspend fun callGroqChat(ctx: PetAiPromptContext, groq: GroqAiSettings): String? {
         val key = groq.apiKey.filterNot { it.isWhitespace() }
         if (key.isEmpty()) return null
@@ -428,11 +483,16 @@ class GroqAiService(
     ): Pair<String?, Int> {
         val payload = JSONObject().apply {
             put("model", model)
-            put("max_tokens", 140)
+            put("max_tokens", 512)
             put("temperature", 0.94)
             put("top_p", 0.92)
             put("presence_penalty", 0.65)
             put("frequency_penalty", 0.55)
+            if (model.contains("qwen3", ignoreCase = true)) {
+                put("reasoning_effort", "none")
+            } else if (model.contains("gpt-oss", ignoreCase = true)) {
+                put("reasoning_effort", "low")
+            }
             put(
                 "messages",
                 JSONArray()
@@ -681,7 +741,21 @@ class GroqAiService(
                 val cut = s.lastIndexOf(' ', 170).takeIf { it > 60 } ?: 170
                 s = s.substring(0, cut).trimEnd(',', ';', ':', ' ') + "…"
             }
+            if (looksLikeMetaReasoning(s)) return ""
             return s
+        }
+
+        private fun looksLikeMetaReasoning(s: String): Boolean {
+            val low = s.lowercase()
+            return low.startsWith("we need to ") ||
+                low.startsWith("i need to ") ||
+                low.startsWith("let's think") ||
+                low.startsWith("okay, let's") ||
+                low.startsWith("the user ") ||
+                low.contains("<=140 chars") ||
+                low.contains("under 140 chars") ||
+                low.contains("under 20 words") ||
+                low.contains("plain text only, no hashtags")
         }
 
         internal fun normalizeLine(text: String): String =
@@ -710,12 +784,7 @@ class GroqAiService(
             val cleaned = THINK_BLOCK_REGEX.replace(textFromContent, " ")
                 .let { UNCLOSED_THINK_REGEX.replace(it, " ") }
                 .trim()
-            if (cleaned.isNotBlank()) return@runCatching cleaned
-
-            val reasoning = msg.optString("reasoning_content", "")
-                .ifBlank { msg.optString("reasoning", "") }
-                .trim()
-            reasoning.takeIf { it.isNotBlank() }
+            cleaned.takeIf { it.isNotBlank() }
         }.getOrNull()
 
         internal fun parseErrorMessage(jsonBody: String): String? = runCatching {

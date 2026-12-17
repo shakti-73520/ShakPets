@@ -13,6 +13,7 @@ import android.net.Uri
 import android.os.Build
 import android.provider.Settings
 import android.widget.Toast
+import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedContent
@@ -1084,29 +1085,248 @@ private fun SizeAndSettingsTab(
     onUpdate: ((PetSettings) -> PetSettings) -> Unit,
     onRestoreDefaults: () -> Unit
 ) {
-    var openSection by rememberSaveable { mutableStateOf("battery") }
-    fun toggleSection(key: String) {
-        openSection = if (openSection == key) "" else key
+    var activeSection by rememberSaveable { mutableStateOf<String?>(null) }
+    BackHandler(enabled = activeSection != null) { activeSection = null }
+
+    val c = settings.companion
+    val powerLabel = when (settings.power) {
+        PetPower.SAVER -> L.pets.settings.saver
+        PetPower.BALANCED -> L.pets.settings.balanced
+        PetPower.LIVELY -> L.pets.settings.lively
+        PetPower.ALWAYS -> L.pets.settings.always
+        null -> "Custom"
+    }
+    val actLabel = when (settings.activity) {
+        0 -> L.common.off
+        1 -> L.pets.settings.activityRare
+        3 -> L.pets.settings.activityOften
+        else -> L.pets.settings.activityNormal
+    }
+
+    val gridItems = remember(settings) {
+        listOf(
+            SettingsTileItem(
+                key = "size",
+                emoji = "📏",
+                title = L.pets.settings.sizeLook,
+                subtitle = "Pet scale & overlay transparency",
+                statusText = "${(settings.size * 100).roundToInt()}%",
+                isActive = true
+            ),
+            SettingsTileItem(
+                key = "behaviour",
+                emoji = "🎭",
+                title = L.pets.settings.behaviour,
+                subtitle = "Tricks, wander, speech, haptics & sounds",
+                statusText = actLabel,
+                isActive = settings.activity > 0 || settings.wander
+            ),
+            SettingsTileItem(
+                key = "power",
+                emoji = "⚡",
+                title = L.pets.settings.power,
+                subtitle = "Frame rates, deep rest & smoothness",
+                statusText = powerLabel,
+                isActive = true
+            ),
+            SettingsTileItem(
+                key = "battery",
+                emoji = "🔋",
+                title = "Smart Battery",
+                subtitle = "Charge targets, milestones & heat alerts",
+                statusText = if (c.batteryEnabled) "Active" else "Off",
+                isActive = c.batteryEnabled
+            ),
+            SettingsTileItem(
+                key = "focus",
+                emoji = "🍅",
+                title = "Focus & Timer",
+                subtitle = "Pomodoro, countdown & stopwatch",
+                statusText = if (c.focusEnabled) "${c.focusWorkMin}m" else "Off",
+                isActive = c.focusEnabled
+            ),
+            SettingsTileItem(
+                key = "wellness",
+                emoji = "💧",
+                title = "Wellness",
+                subtitle = "Eye rest (20-20-20) & hydration",
+                statusText = if (c.eyeRestEnabled || c.hydrationEnabled) "Active" else "Off",
+                isActive = c.eyeRestEnabled || c.hydrationEnabled
+            ),
+            SettingsTileItem(
+                key = "media",
+                emoji = "🎵",
+                title = "Music & Dance",
+                subtitle = "Beat sync, styles, heat & potty rules",
+                statusText = if (c.mediaDanceEnabled) c.danceStyle.label else "Off",
+                isActive = c.mediaDanceEnabled
+            ),
+            SettingsTileItem(
+                key = "notifications",
+                emoji = "🔔",
+                title = "Notifications",
+                subtitle = "Allowlisted app badges & shortcuts",
+                statusText = if (c.notifAttentionEnabled) "${c.notifAllowedPackages.size} apps" else "Off",
+                isActive = c.notifAttentionEnabled
+            ),
+            SettingsTileItem(
+                key = "habits",
+                emoji = "🏆",
+                title = "Habits & Streaks",
+                subtitle = "Daily pet care & focus milestones",
+                statusText = if (c.habitsEnabled) "Active" else "Off",
+                isActive = c.habitsEnabled
+            ),
+            SettingsTileItem(
+                key = "living",
+                emoji = "🐾",
+                title = "Living Pet Life",
+                subtitle = "Touch zones, daily habits & bathroom",
+                statusText = c.living.bathroomFrequency.label,
+                isActive = c.living.enabled
+            ),
+            SettingsTileItem(
+                key = "motion",
+                emoji = "🧭",
+                title = "Motion Sense 2.0",
+                subtitle = "Tilt glide, shake, flip & gestures",
+                statusText = if (c.motion.enabled) c.motion.performanceMode.label else "Off",
+                isActive = c.motion.enabled
+            ),
+            SettingsTileItem(
+                key = "atmosphere",
+                emoji = "🌌",
+                title = "Atmosphere FX",
+                subtitle = "16 full-screen weather & glow effects",
+                statusText = if (c.atmosphere.globalEnabled) c.atmosphere.performanceMode.label.substringBefore(" ") else "Off",
+                isActive = c.atmosphere.globalEnabled
+            ),
+            SettingsTileItem(
+                key = "groq",
+                emoji = "🤖",
+                title = "Groq AI",
+                subtitle = "Contextual speech & 2-pet AI director",
+                statusText = if (c.groq.enabled && c.groq.hasKey) "Ready" else if (c.groq.enabled) "No key" else "Off",
+                isActive = c.groq.enabled
+            ),
+            SettingsTileItem(
+                key = "app_context",
+                emoji = "📱",
+                title = "App Context",
+                subtitle = "Reading, gaming & late-night reactions",
+                statusText = if (c.appContext.enabled) "Active" else "Off",
+                isActive = c.appContext.enabled
+            ),
+            SettingsTileItem(
+                key = "buddy",
+                emoji = "💞",
+                title = "2-Pet Buddy",
+                subtitle = "Football, chat, dance, fight & love",
+                statusText = if (c.buddy.enabled) c.buddy.buddyKind.id.replaceFirstChar { it.uppercase() } else "Off",
+                isActive = c.buddy.enabled
+            ),
+            SettingsTileItem(
+                key = "chaos",
+                emoji = "⚡",
+                title = "Chaos & Powers",
+                subtitle = "Portals, tornado, arcade, aura & trails",
+                statusText = if (c.chaos.enabled) "Active" else "Off",
+                isActive = c.chaos.enabled
+            ),
+            SettingsTileItem(
+                key = "tools",
+                emoji = "🛠️",
+                title = "Tools & Perms",
+                subtitle = "Quick menu tools & device permissions",
+                statusText = "Manage",
+                isActive = c.quickToolsEnabled
+            )
+        )
     }
 
     BoxWithConstraints(Modifier.fillMaxSize()) {
         val twoCol = maxWidth >= 500.dp
+        val gridCols = if (maxWidth >= 680.dp) 3 else 2
 
-        Column(
-            modifier = Modifier
-                .fillMaxSize()
-                .verticalScroll(rememberScrollState())
-                .padding(start = 16.dp, end = 16.dp, bottom = 24.dp),
-            verticalArrangement = Arrangement.spacedBy(14.dp)
-        ) {
-            // 1. Size & look expandable quilted card
-            ExpandableQuiltedSectionCard(
-                title = L.pets.settings.sizeLook,
-                summary = "${(settings.size * 100).roundToInt()}% size · ${(settings.opacity * 100).roundToInt()}% opacity",
-                expanded = openSection == "size",
-                onToggle = { toggleSection("size") },
-                testTag = "section_size_look"
-            ) {
+        AnimatedContent(
+            targetState = activeSection,
+            transitionSpec = { fadeIn() togetherWith fadeOut() },
+            label = "settingsGridOrDetail",
+            modifier = Modifier.fillMaxSize()
+        ) { sectionKey ->
+            if (sectionKey == null) {
+                Column(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .verticalScroll(rememberScrollState())
+                        .padding(start = 16.dp, end = 16.dp, bottom = 24.dp),
+                    verticalArrangement = Arrangement.spacedBy(12.dp)
+                ) {
+                    val rows = gridItems.chunked(gridCols)
+                    rows.forEach { rowItems ->
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(12.dp)
+                        ) {
+                            rowItems.forEach { item ->
+                                SettingsGridTileCard(
+                                    item = item,
+                                    onClick = { activeSection = item.key },
+                                    modifier = Modifier.weight(1f)
+                                )
+                            }
+                            repeat(gridCols - rowItems.size) {
+                                Spacer(Modifier.weight(1f))
+                            }
+                        }
+                    }
+
+                    Spacer(Modifier.height(4.dp))
+                    TactilePillButton(
+                        onClick = onRestoreDefaults,
+                        tone = PillTone.Cream,
+                        stitched = true,
+                        minHeight = 48.dp,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("restore_defaults_button")
+                    ) {
+                        Text(
+                            text = L.pets.settings.restoreDefaults,
+                            fontFamily = NunitoFontFamily,
+                            fontSize = 15.sp,
+                            fontWeight = FontWeight.Bold,
+                            color = AppColors.onBackground
+                        )
+                    }
+
+                    Text(
+                        text = stringResource(R.string.gpl_notice),
+                        fontFamily = JakartaFontFamily,
+                        fontSize = 11.5.sp,
+                        lineHeight = 16.sp,
+                        color = AppColors.textMuted,
+                        textAlign = TextAlign.Center,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 8.dp, vertical = 2.dp)
+                    )
+                }
+            } else {
+                val activeItem = gridItems.firstOrNull { it.key == sectionKey } ?: gridItems.first()
+                SettingsSectionDetailHost(
+                    item = activeItem,
+                    onBack = { activeSection = null }
+                ) {
+                    when (sectionKey) {
+                        "size" -> {
+                            ExpandableQuiltedSectionCard(
+                                title = L.pets.settings.sizeLook,
+                                summary = "${(settings.size * 100).roundToInt()}% size · ${(settings.opacity * 100).roundToInt()}% opacity",
+                                expanded = true,
+                                onToggle = {},
+                                testTag = "section_size_look"
+                            ) {
                 if (twoCol) {
                     Row(
                         modifier = Modifier.fillMaxWidth(),
@@ -1158,20 +1378,16 @@ private fun SizeAndSettingsTab(
                 }
             }
 
-            // 2. Behaviour expandable quilted card
-            val actLabel = when (settings.activity) {
-                0 -> L.common.off
-                1 -> L.pets.settings.activityRare
-                3 -> L.pets.settings.activityOften
-                else -> L.pets.settings.activityNormal
             }
+            "behaviour" -> {
+            // 2. Behaviour expandable quilted card
             ExpandableQuiltedSectionCard(
                 title = L.pets.settings.behaviour,
                 summary = "Tricks: $actLabel · " +
                     (if (settings.wander) "Wanders" else "Stays put") +
                     (if (settings.speech) " · Speech on" else ""),
-                expanded = openSection == "behaviour",
-                onToggle = { toggleSection("behaviour") },
+                expanded = true,
+                onToggle = {},
                 testTag = "section_behaviour"
             ) {
                 Text(
@@ -1246,6 +1462,26 @@ private fun SizeAndSettingsTab(
                             )
                         }
                     }
+                    Spacer(Modifier.height(8.dp))
+                    PetSwitchRow(
+                        title = "Pet sounds",
+                        subtitle = "Dedicated synthesized voice & foley sounds for each pet and action.",
+                        checked = settings.companion.petSoundsEnabled,
+                        testTag = "switch_pet_sounds",
+                        onCheckedChange = { v ->
+                            onUpdate { it.copy(companion = it.companion.copy(petSoundsEnabled = v)) }
+                        }
+                    )
+                    Spacer(Modifier.height(8.dp))
+                    PetSwitchRow(
+                        title = "Keep pet active (Never stay idle)",
+                        subtitle = "Even when untouched or after 5 min idle, occasionally walks, climbs edges & jumps.",
+                        checked = settings.alwaysActiveLocomotion,
+                        testTag = "switch_always_active_locomotion",
+                        onCheckedChange = { v ->
+                            onUpdate { it.copy(alwaysActiveLocomotion = v) }
+                        }
+                    )
                 } else {
                     Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                         PetSwitchRow(
@@ -1276,7 +1512,39 @@ private fun SizeAndSettingsTab(
                             testTag = "switch_haptics",
                             onCheckedChange = { v -> onUpdate { it.copy(haptics = v) } }
                         )
+                        PetSwitchRow(
+                            title = "Pet sounds",
+                            subtitle = "Dedicated synthesized voice & foley sounds for each pet and action.",
+                            checked = settings.companion.petSoundsEnabled,
+                            testTag = "switch_pet_sounds",
+                            onCheckedChange = { v ->
+                                onUpdate { it.copy(companion = it.companion.copy(petSoundsEnabled = v)) }
+                            }
+                        )
+                        PetSwitchRow(
+                            title = "Keep pet active (Never stay idle)",
+                            subtitle = "Even when untouched or after 5 min idle, occasionally walks, climbs edges & jumps.",
+                            checked = settings.alwaysActiveLocomotion,
+                            testTag = "switch_always_active_locomotion",
+                            onCheckedChange = { v ->
+                                onUpdate { it.copy(alwaysActiveLocomotion = v) }
+                            }
+                        )
                     }
+                }
+
+                if (settings.companion.petSoundsEnabled) {
+                    Spacer(Modifier.height(10.dp))
+                    PetSliderRow(
+                        label = "Sound volume",
+                        valueText = "${(settings.companion.petSoundVolume * 100f).roundToInt()}%",
+                        value = settings.companion.petSoundVolume,
+                        range = 0.1f..1.0f,
+                        steps = 8,
+                        onValueChange = { v ->
+                            onUpdate { it.copy(companion = it.companion.copy(petSoundVolume = v.coerceIn(0.1f, 1.0f))) }
+                        }
+                    )
                 }
 
                 if (settings.speech) {
@@ -1320,6 +1588,8 @@ private fun SizeAndSettingsTab(
                 }
             }
 
+            }
+            "power" -> {
             // 3. Battery & smoothness expandable quilted card
             val powerSummary = when (settings.power) {
                 PetPower.SAVER -> "${L.pets.settings.saver} · ${settings.idleFps} fps"
@@ -1331,8 +1601,8 @@ private fun SizeAndSettingsTab(
             ExpandableQuiltedSectionCard(
                 title = L.pets.settings.power,
                 summary = powerSummary,
-                expanded = openSection == "power",
-                onToggle = { toggleSection("power") },
+                expanded = true,
+                onToggle = {},
                 testTag = "section_power_smoothness"
             ) {
                 Text(
@@ -1482,129 +1752,99 @@ private fun SizeAndSettingsTab(
                 }
             }
 
-            // 4. Smart Battery Companion (Highest priority utility expansion)
-            SmartBatteryCompanionCard(
-                settings = settings,
-                expanded = openSection == "battery",
-                onToggleExpand = { toggleSection("battery") },
-                onUpdate = onUpdate
-            )
-
-            // 5. Focus & Productivity
-            FocusCompanionCard(
-                settings = settings,
-                expanded = openSection == "focus",
-                onToggleExpand = { toggleSection("focus") },
-                onUpdate = onUpdate
-            )
-
-            // 6. Wellness Reminders (Eye Rest & Hydration)
-            WellnessRemindersCard(
-                settings = settings,
-                expanded = openSection == "wellness",
-                onToggleExpand = { toggleSection("wellness") },
-                onOpenPermissions = onOpenPermissions,
-                onUpdate = onUpdate
-            )
-
-            // 7. Music & Media Dance
-            MediaDanceCard(
-                settings = settings,
-                expanded = openSection == "media",
-                onToggleExpand = { toggleSection("media") },
-                onOpenPermissions = onOpenPermissions,
-                onUpdate = onUpdate
-            )
-
-            // 8. Notifications & Attention (Selected apps + clickable launcher icon)
-            NotifAttentionCard(
-                settings = settings,
-                expanded = openSection == "notifications",
-                onToggleExpand = { toggleSection("notifications") },
-                onOpenPermissions = onOpenPermissions,
-                onUpdate = onUpdate
-            )
-
-            // 9. Pet Habits & Rewards
-            HabitStreakCard(
-                settings = settings,
-                expanded = openSection == "habits",
-                onToggleExpand = { toggleSection("habits") },
-                onUpdate = onUpdate
-            )
-
-            // 10. Living Pet Behaviours & Bathroom Personality
-            LivingPetSettingsCard(
-                settings = settings,
-                expanded = openSection == "living",
-                onToggleExpand = { toggleSection("living") },
-                onUpdate = onUpdate
-            )
-
-            // 11. Pet Motion Sense 2.0 (Sensor Fusion & Gestures)
-            MotionSenseSettingsCard(
-                settings = settings,
-                expanded = openSection == "motion",
-                onToggleExpand = { toggleSection("motion") },
-                onUpdate = onUpdate
-            )
-
-            // 12. Full-Screen Atmosphere & Dynamic Visual Effects Engine
-            AtmosphereSettingsCard(
-                settings = settings,
-                expanded = openSection == "atmosphere",
-                onToggleExpand = { toggleSection("atmosphere") },
-                onUpdate = onUpdate
-            )
-
-            // 13. Groq AI Companion (Contextual Speech, Test Key & Anti-Duplication)
-            GroqAiSettingsCard(
-                settings = settings,
-                expanded = openSection == "groq",
-                onToggleExpand = { toggleSection("groq") },
-                onUpdate = onUpdate
-            )
-
-            // 14. Utilities & Quick Actions + Permissions Manager
-            QuickToolsAndPermissionsCard(
-                settings = settings,
-                expanded = openSection == "tools",
-                onToggleExpand = { toggleSection("tools") },
-                onOpenPermissions = onOpenPermissions,
-                onUpdate = onUpdate
-            )
-
-            // Restore defaults stitched button
-            TactilePillButton(
-                onClick = onRestoreDefaults,
-                tone = PillTone.Cream,
-                stitched = true,
-                minHeight = 48.dp,
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .testTag("restore_defaults_button")
-            ) {
-                Text(
-                    text = L.pets.settings.restoreDefaults,
-                    fontFamily = NunitoFontFamily,
-                    fontSize = 15.sp,
-                    fontWeight = FontWeight.Bold,
-                    color = AppColors.onBackground
-                )
             }
-
-            // 5. Centered GPLv3 attribution footer
-            Text(
-                text = stringResource(R.string.gpl_notice),
-                fontFamily = JakartaFontFamily,
-                fontSize = 11.5.sp,
-                lineHeight = 16.sp,
-                color = AppColors.textMuted,
-                textAlign = TextAlign.Center,
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(horizontal = 8.dp, vertical = 2.dp)
+            "battery" -> SmartBatteryCompanionCard(
+                settings = settings,
+                expanded = true,
+                onToggleExpand = {},
+                onUpdate = onUpdate
             )
+            "focus" -> FocusCompanionCard(
+                settings = settings,
+                expanded = true,
+                onToggleExpand = {},
+                onUpdate = onUpdate
+            )
+            "wellness" -> WellnessRemindersCard(
+                settings = settings,
+                expanded = true,
+                onToggleExpand = {},
+                onOpenPermissions = onOpenPermissions,
+                onUpdate = onUpdate
+            )
+            "media" -> MediaDanceCard(
+                settings = settings,
+                expanded = true,
+                onToggleExpand = {},
+                onOpenPermissions = onOpenPermissions,
+                onUpdate = onUpdate
+            )
+            "notifications" -> NotifAttentionCard(
+                settings = settings,
+                expanded = true,
+                onToggleExpand = {},
+                onOpenPermissions = onOpenPermissions,
+                onUpdate = onUpdate
+            )
+            "habits" -> HabitStreakCard(
+                settings = settings,
+                expanded = true,
+                onToggleExpand = {},
+                onUpdate = onUpdate
+            )
+            "living" -> LivingPetSettingsCard(
+                settings = settings,
+                expanded = true,
+                onToggleExpand = {},
+                onUpdate = onUpdate
+            )
+            "motion" -> MotionSenseSettingsCard(
+                settings = settings,
+                expanded = true,
+                onToggleExpand = {},
+                onUpdate = onUpdate
+            )
+            "atmosphere" -> AtmosphereSettingsCard(
+                settings = settings,
+                expanded = true,
+                onToggleExpand = {},
+                onUpdate = onUpdate
+            )
+            "groq" -> GroqAiSettingsCard(
+                settings = settings,
+                expanded = true,
+                onToggleExpand = {},
+                onUpdate = onUpdate
+            )
+            "app_context" -> AppContextSettingsCard(
+                settings = settings,
+                expanded = true,
+                onToggleExpand = {},
+                onOpenPermissions = onOpenPermissions,
+                onUpdate = onUpdate
+            )
+            "buddy" -> BuddySettingsCard(
+                settings = settings,
+                expanded = true,
+                onToggleExpand = {},
+                onUpdate = onUpdate
+            )
+            "chaos" -> ChaosSettingsCard(
+                settings = settings,
+                expanded = true,
+                onToggleExpand = {},
+                onUpdate = onUpdate
+            )
+            "tools" -> QuickToolsAndPermissionsCard(
+                settings = settings,
+                expanded = true,
+                onToggleExpand = {},
+                onOpenPermissions = onOpenPermissions,
+                onUpdate = onUpdate
+            )
+            }
+            }
+            }
         }
     }
 }

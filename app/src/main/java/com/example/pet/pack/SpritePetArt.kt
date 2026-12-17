@@ -346,7 +346,10 @@ internal class SpritePetArt(
         if (s.trick != lastTrick) {
             val t = s.trick
             lastTrick = t
-            if (t != Trick.NONE && t != Trick.WANDER) trickPicture(s, t, now)
+            if (t != Trick.NONE && t != Trick.WANDER && t != Trick.CLIMB_EDGE) trickPicture(s, t, now)
+        }
+        if (s.isEdgeJumping && react == null) {
+            reactWith(m.move("hop"), now)
         }
         val mood = s.mood()
         if (mood != lastMood) {
@@ -363,7 +366,7 @@ internal class SpritePetArt(
             heldStart = now
             if (held) prefetch(dragAnim)
         }
-        val moving = !s.held && (s.trick == Trick.WANDER || abs(s.vx) > 30f * s.d)
+        val moving = !s.held && (s.trick == Trick.WANDER || s.isClimbing || abs(s.vx) > 30f * s.d)
         if (moving != roaming) {
             roaming = moving
             roamStart = now

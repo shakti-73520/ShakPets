@@ -61,7 +61,9 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.TransformOrigin
 import androidx.compose.ui.graphics.drawscope.translate
+import androidx.compose.ui.graphics.drawscope.withTransform
 import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.graphics.nativeCanvas
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.layout.Layout
 import androidx.compose.ui.layout.layoutId
@@ -147,6 +149,8 @@ internal class PetOverlayManager(
     private var wm: WindowManager? = null
     private var session: Session? = null
     private var atmosphereWin: Win? = null
+    private var buddyStageWin: Win? = null
+    private var buddyWin: Win? = null
     private var petWin: Win? = null
     private var stageWin: Win? = null
     private var menuWin: Win? = null
@@ -157,6 +161,8 @@ internal class PetOverlayManager(
     private var packsJob: Job? = null
     private var notifsJob: Job? = null
     private var messJob: Job? = null
+    private var toyJob: Job? = null
+    private var chaosJob: Job? = null
     private var opWatch: AppOpsManager.OnOpChangedListener? = null
     private var configCallbacks: ComponentCallbacks? = null
 
@@ -203,6 +209,16 @@ internal class PetOverlayManager(
         private val hit = FloatArray(4)
         var petW = 0
         var petH = 0
+
+        var buddySim: PetSim? = null
+        var buddyArt by mutableStateOf<PetArt?>(null)
+        val buddyFrame = FloatArray(4)
+        private val buddyHit = FloatArray(4)
+        var buddyW = 0
+        var buddyH = 0
+        var buddyStageX = 0
+        var buddyStageY = 0
+        var buddyStageHideJob: Job? = null
         var stageW = 0
         var stageH = 0
         var stageUp = 0f
@@ -241,6 +257,18 @@ internal class PetOverlayManager(
             return true
         }
 
+        fun wantBuddyFrame(): Boolean {
+            val bs = buddySim ?: return false
+            val ba = buddyArt ?: return false
+            ba.windowFrame(bs, buddyFrame)
+            val w = quantize(ceil(buddyFrame[2] - buddyFrame[0]).toInt().coerceAtLeast(16))
+            val h = quantize(ceil(buddyFrame[3] - buddyFrame[1]).toInt().coerceAtLeast(16))
+            if (w == buddyW && h == buddyH) return false
+            buddyW = w
+            buddyH = h
+            return true
+        }
+
         /** True when local point (lx, ly) inside petWin lands on the pet body. */
         fun onBody(lx: Float, ly: Float): Boolean {
             val bx = lx + frame[0]
@@ -252,8 +280,21 @@ internal class PetOverlayManager(
             return abs(bx) <= r && abs(by) <= r
         }
 
+        fun onBuddyBody(lx: Float, ly: Float): Boolean {
+            val bs = buddySim ?: return false
+            val ba = buddyArt ?: return false
+            val bx = lx + buddyFrame[0]
+            val by = ly + buddyFrame[1]
+            if (ba.hitFrame(bs, buddyHit)) {
+                return bx in buddyHit[0]..buddyHit[2] && by in buddyHit[1]..buddyHit[3]
+            }
+            val r = max(bs.r * 1.45f, 24f * density)
+            return abs(bx) <= r && abs(by) <= r
+        }
+
         /** -1 left half, +1 right half relative to the pet body center. */
         fun side(lx: Float): Int = if (lx + frame[0] < 0f) -1 else 1
+        fun buddySide(lx: Float): Int = if (lx + buddyFrame[0] < 0f) -1 else 1
 
         private fun quantize(px: Int): Int = ((px + 15) / 16) * 16
     }
@@ -316,7 +357,7 @@ internal class PetOverlayManager(
         scope = newScope
         session = ses
 
-        // Layer order: full-screen atmosphere FIRST (underneath pet/stage/menu), then stage, then pet.
+        // Layer order: full-screen atmosphere FIRST (underneath pet/stage/menu), then stage, buddy, then primary pet.
         atmosphereWin = addAtmosphere(appContext, ses)
         stageWin = addStage(appContext, ses)
         petWin = addPet(appContext, ses)
@@ -324,6 +365,7 @@ internal class PetOverlayManager(
             stop()
             return false
         }
+        syncBuddyWindows(ses)
 
         watchOverlayOp()
         watchConfigChanges()
@@ -356,6 +398,23 @@ internal class PetOverlayManager(
                 syncMessWindows(ses, livingState.activeMesses)
             }
         }
+        toyJob = newScope.launch {
+            launch {
+                PetEventManager.buddyController.toyState.collect {
+                    syncAtmosphereWindow(ses, PetEventManager.atmosphereStateFlow(appContext).value)
+                }
+            }
+            launch {
+                PetEventManager.buddyController.arenaState.collect {
+                    syncAtmosphereWindow(ses, PetEventManager.atmosphereStateFlow(appContext).value)
+                }
+            }
+        }
+        chaosJob = newScope.launch {
+            PetEventManager.chaosController.overlayState.collect {
+                syncAtmosphereWindow(ses, PetEventManager.atmosphereStateFlow(appContext).value)
+            }
+        }
         return true
     }
 
@@ -372,17 +431,24 @@ internal class PetOverlayManager(
         notifsJob = null
         messJob?.cancel()
         messJob = null
+        toyJob?.cancel()
+        toyJob = null
+        chaosJob?.cancel()
+        chaosJob = null
         PetEventManager.stop()
         val ses = session
         if (ses != null) {
             persistPosition(ses)
             ses.hideJob?.cancel()
             ses.stageHideJob?.cancel()
+            ses.buddyStageHideJob?.cancel()
         }
         messWins.forEach { (_, w) -> remove(w) }
         messWins.clear()
         notifWin = remove(notifWin)
         menuWin = remove(menuWin)
+        buddyWin = remove(buddyWin)
+        buddyStageWin = remove(buddyStageWin)
         stageWin = remove(stageWin)
         petWin = remove(petWin)
         atmosphereWin = remove(atmosphereWin)
@@ -415,6 +481,7 @@ internal class PetOverlayManager(
             update(w)
         }
         ses.sim.poke()
+        syncBuddyWindows(ses)
         follow(ses)
     }
 
@@ -433,6 +500,15 @@ internal class PetOverlayManager(
         ses.sim.boundsH = ses.area.height().toFloat()
         ses.sim.x = fx * ses.sim.boundsW
         ses.sim.y = fy * ses.sim.boundsH
+        ses.buddySim?.let { bs ->
+            val bfx = (bs.x / oldW).coerceIn(0f, 1f)
+            val bfy = (bs.y / oldH).coerceIn(0f, 1f)
+            bs.boundsW = ses.area.width().toFloat()
+            bs.boundsH = ses.area.height().toFloat()
+            bs.x = bfx * bs.boundsW
+            bs.y = bfy * bs.boundsH
+            bs.poke()
+        }
         ses.recomputeStageSize()
         stageWin?.let { w ->
             w.params.width = ses.stageW
@@ -440,8 +516,15 @@ internal class PetOverlayManager(
             placeStage(ses, w.params)
             update(w)
         }
+        buddyStageWin?.let { w ->
+            w.params.width = ses.stageW
+            w.params.height = ses.stageH
+            placeBuddyStage(ses, w.params)
+            update(w)
+        }
         syncMessWindows(ses, PetEventManager.livingController?.activeMesses ?: emptyList())
         ses.sim.poke()
+        syncBuddyWindows(ses)
         follow(ses)
     }
 
@@ -553,7 +636,200 @@ internal class PetOverlayManager(
         val p = params(ses.petW, ses.petH, WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL)
         if (Build.VERSION.SDK_INT >= 34) p.setCanPlayMoveAnimation(false)
         placePet(ses, p)
-        return add(host(ses.owner, PetTouchFrame(a, ses)) { PetBody(ses) }, p)
+        return add(host(ses.owner, PetTouchFrame(a, ses, isBuddy = false)) { PetBody(ses) }, p)
+    }
+
+    private fun syncBuddyWindows(ses: Session) {
+        if (session !== ses) return
+        val bCfg = ses.settings.companion.buddy
+        if (!bCfg.enabled) {
+            PetEventManager.bindBuddySim(ses.sim, null)
+            ses.buddyStageHideJob?.cancel()
+            ses.buddyStageHideJob = null
+            buddyWin = remove(buddyWin)
+            buddyStageWin = remove(buddyStageWin)
+            ses.buddySim = null
+            ses.buddyArt = null
+            return
+        }
+
+        val buddySettings = ses.settings.copy(
+            kind = bCfg.buddyKind,
+            packId = bCfg.buddyPackId ?: "",
+            looks = mapOf(bCfg.buddyKind to com.example.pet.PetLook(palette = bCfg.buddyPalette)),
+            size = (ses.settings.size * bCfg.buddySizeScale).coerceIn(0.45f, 1.65f)
+        )
+        val buddyD = ses.density * buddySettings.size
+        val buddyArt = createArtFor(buddySettings, buddyD, live = true)
+        val existingSim = ses.buddySim
+        val buddySim = existingSim ?: PetSim(buddyD).apply {
+            boundsW = ses.area.width().toFloat()
+            boundsH = ses.area.height().toFloat()
+            greet = false
+            x = (ses.sim.x + ses.sim.r * 2.5f).coerceIn(r * 1.4f, max(r * 1.4f, boundsW - r * 1.4f))
+            y = ses.sim.y.coerceIn(r * 2.0f, max(r * 2.0f, boundsH - r * 1.6f))
+        }
+        buddySim.d = buddyD
+        buddySim.art = buddyArt
+        buddySim.petKind = bCfg.buddyKind
+        buddySim.pokeZonesEnabled = ses.settings.companion.living.pokeZonesEnabled
+        buddySim.livingEffectsEnabled = ses.settings.companion.living.effectsEnabled
+        buddySim.tuning = buddySettings.tuning()
+        buddySim.lines = linesFor(buddySettings)
+        ses.buddySim = buddySim
+        ses.buddyArt = buddyArt
+        ses.wantBuddyFrame()
+
+        if (buddyStageWin == null) {
+            buddyStageWin = addBuddyStage(appContext, ses)
+        } else {
+            buddyStageWin?.let { w ->
+                w.params.width = ses.stageW
+                w.params.height = ses.stageH
+                placeBuddyStage(ses, w.params)
+                update(w)
+            }
+        }
+        if (buddyWin == null) {
+            buddyWin = addBuddyPet(appContext, ses)
+        }
+        PetEventManager.bindBuddySim(ses.sim, buddySim)
+        buddySim.poke()
+        followBuddy(ses)
+    }
+
+    private fun followBuddy(ses: Session) {
+        if (session !== ses) return
+        val bs = ses.buddySim ?: return
+        buddyWin?.let { w ->
+            val resized = ses.wantBuddyFrame()
+            if (resized) {
+                w.params.width = ses.buddyW
+                w.params.height = ses.buddyH
+            }
+            if (placeBuddyPet(ses, w.params) || resized) update(w)
+        }
+        buddyStageWin?.let { w ->
+            if (bs.speechVisible || particlesAlive(bs) || bs.trick == Trick.EAT) {
+                ses.buddyStageHideJob?.cancel()
+                ses.buddyStageHideJob = null
+                if (placeBuddyStage(ses, w.params)) update(w)
+                if (w.view.visibility != View.VISIBLE) w.view.visibility = View.VISIBLE
+            } else if (w.view.visibility == View.VISIBLE && ses.buddyStageHideJob == null) {
+                ses.buddyStageHideJob = scope?.launch {
+                    delay(350)
+                    ses.buddyStageHideJob = null
+                    if (session === ses) w.view.visibility = View.GONE
+                }
+            }
+        }
+    }
+
+    private fun addBuddyPet(a: Context, ses: Session): Win? {
+        val p = params(ses.buddyW, ses.buddyH, WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL)
+        if (Build.VERSION.SDK_INT >= 34) p.setCanPlayMoveAnimation(false)
+        placeBuddyPet(ses, p)
+        return add(host(ses.owner, PetTouchFrame(a, ses, isBuddy = true)) { BuddyPetBody(ses) }, p)
+    }
+
+    private fun placeBuddyPet(ses: Session, p: WindowManager.LayoutParams): Boolean {
+        val bs = ses.buddySim ?: return false
+        val x = (ses.area.left + bs.x + ses.buddyFrame[0]).roundToInt()
+        val y = (ses.area.top + bs.y + ses.buddyFrame[1]).roundToInt()
+        if (x == p.x && y == p.y) return false
+        p.x = x
+        p.y = y
+        return true
+    }
+
+    @Composable
+    private fun BuddyPetBody(ses: Session) {
+        val bs = ses.buddySim ?: return
+        val art = ses.buddyArt ?: return
+        val opacity = ses.settings.opacity
+        val haptic = LocalHapticFeedback.current
+        SideEffect {
+            bs.hapticLight = { haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove) }
+            bs.hapticStrong = { haptic.performHapticFeedback(HapticFeedbackType.LongPress) }
+        }
+        LaunchedEffect(bs) { runPetLoop(bs) }
+        LaunchedEffect(bs) { snapshotFlow { bs.frame }.collect { followBuddy(ses) } }
+
+        Canvas(
+            Modifier
+                .fillMaxSize()
+                .then(if (opacity < 0.99f) Modifier.graphicsLayer { alpha = opacity } else Modifier)
+        ) {
+            bs.frame
+            translate(left = -ses.buddyFrame[0] - size.width / 2f, top = -ses.buddyFrame[1] - size.height / 2f) {
+                drawPet(bs, art, particles = false)
+            }
+        }
+    }
+
+    private fun addBuddyStage(a: Context, ses: Session): Win? {
+        val p = params(ses.stageW, ses.stageH, WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE)
+        p.alpha = passThroughAlpha(a)
+        placeBuddyStage(ses, p)
+        val root = host(ses.owner, FrameLayout(a)) { BuddyStage(ses) }
+        root.visibility = View.GONE
+        return add(root, p)
+    }
+
+    private fun placeBuddyStage(ses: Session, p: WindowManager.LayoutParams): Boolean {
+        val bs = ses.buddySim ?: return false
+        val x = (ses.area.left + bs.x - ses.stageW / 2f).roundToInt()
+            .coerceIn(0, max(0, ses.screenW - ses.stageW))
+        val y = (ses.area.top + bs.y - ses.stageUp).roundToInt()
+        ses.buddyStageX = x
+        ses.buddyStageY = y
+        if (x == p.x && y == p.y) return false
+        p.x = x
+        p.y = y
+        return true
+    }
+
+    @Composable
+    private fun BuddyStage(ses: Session) {
+        val bs = ses.buddySim ?: return
+        val art = ses.buddyArt ?: return
+        val opacity = ses.settings.opacity
+        Layout(
+            modifier = Modifier.fillMaxSize(),
+            content = {
+                Canvas(
+                    Modifier
+                        .layoutId(ID_FX)
+                        .then(if (opacity < 0.99f) Modifier.graphicsLayer { alpha = opacity } else Modifier)
+                ) {
+                    bs.frame
+                    drawParticles(bs, art, (ses.buddyStageX - ses.area.left).toFloat(), (ses.buddyStageY - ses.area.top).toFloat())
+                }
+                AnimatedVisibility(
+                    visible = bs.speechVisible,
+                    modifier = Modifier.layoutId(ID_BUBBLE),
+                    enter = fadeIn() + scaleIn(initialScale = 0.6f, transformOrigin = TransformOrigin(0.5f, 1f)),
+                    exit = fadeOut() + scaleOut(targetScale = 0.8f, transformOrigin = TransformOrigin(0.5f, 1f))
+                ) {
+                    MascotSpeechBubble(bs.speechText)
+                }
+            }
+        ) { measurables, constraints ->
+            val fx = measurables.first { it.layoutId == ID_FX }
+                .measure(Constraints.fixed(constraints.maxWidth, constraints.maxHeight))
+            val loose = constraints.copy(minWidth = 0, minHeight = 0)
+            val bubble = measurables.firstOrNull { it.layoutId == ID_BUBBLE }
+                ?.measure(loose.copy(maxWidth = min(loose.maxWidth, 240.dp.roundToPx())))
+            val pad = 6.dp.roundToPx()
+            layout(constraints.maxWidth, constraints.maxHeight) {
+                bs.frame
+                fx.place(0, 0)
+                if (bubble != null) {
+                    val at = anchorAboveHead(bs, bubble.width, bubble.height, ses.area.width(), pad)
+                    bubble.place(ses.area.left + at.x - ses.buddyStageX, ses.area.top + at.y - ses.buddyStageY)
+                }
+            }
+        }
     }
 
     private fun placePet(ses: Session, p: WindowManager.LayoutParams): Boolean {
@@ -613,8 +889,11 @@ internal class PetOverlayManager(
         if (session !== ses) return
         val w = atmosphereWin ?: return
         val peeActive = ses.sim.trick == Trick.BATHROOM_PEE && ses.sim.streamIntensity > 0.01f
+        val toyActive = PetEventManager.buddyController.toyState.value.active
+        val arenaActive = PetEventManager.buddyController.arenaState.value.active
+        val chaosActive = PetEventManager.chaosController.overlayState.value.hasVisuals
         ses.lastPeeOverlayActive = peeActive
-        val shouldShow = (atm.active && ses.settings.companion.atmosphere.globalEnabled) || peeActive
+        val shouldShow = (atm.active && ses.settings.companion.atmosphere.globalEnabled) || peeActive || toyActive || arenaActive || chaosActive
         val targetVis = if (shouldShow) View.VISIBLE else View.GONE
         if (w.view.visibility != targetVis) {
             w.view.visibility = targetVis
@@ -625,6 +904,9 @@ internal class PetOverlayManager(
     private fun AtmosphereOverlay(ses: Session) {
         val ctrl = remember { PetEventManager.atmosphereController(appContext) }
         val state by ctrl.state.collectAsState()
+        val toy by PetEventManager.buddyController.toyState.collectAsState()
+        val arena by PetEventManager.buddyController.arenaState.collectAsState()
+        val chaos by PetEventManager.chaosController.overlayState.collectAsState()
         val cfg = ses.settings.companion.atmosphere
         val latestCfg by rememberUpdatedState(cfg)
         var canvasSize by remember { mutableStateOf(IntSize.Zero) }
@@ -691,6 +973,627 @@ internal class PetOverlayManager(
                     bottomY = size.height - 6f * ses.sim.d,
                     viewWidth = size.width
                 )
+            }
+            if (arena.active) {
+                drawBuddyArena(
+                    arena = arena,
+                    left = ses.area.left.toFloat(),
+                    top = ses.area.top.toFloat(),
+                    density = ses.density
+                )
+            }
+            if (toy.active) {
+                drawBuddyToy(
+                    toy = toy,
+                    left = ses.area.left.toFloat(),
+                    top = ses.area.top.toFloat(),
+                    cx = ses.area.left + toy.x,
+                    cy = ses.area.top + toy.y,
+                    density = ses.density
+                )
+            }
+            if (chaos.hasVisuals) {
+                drawChaosOverlay(
+                    chaos = chaos,
+                    left = ses.area.left.toFloat(),
+                    top = ses.area.top.toFloat(),
+                    viewWidth = size.width,
+                    density = ses.density
+                )
+            }
+        }
+    }
+
+    private fun androidx.compose.ui.graphics.drawscope.DrawScope.drawChaosOverlay(
+        chaos: com.example.companion.chaos.ChaosOverlayState,
+        left: Float,
+        top: Float,
+        viewWidth: Float,
+        density: Float
+    ) {
+        val themeColor = when (chaos.themeKind) {
+            com.example.pet.PetKind.CINDER -> androidx.compose.ui.graphics.Color(0xFFFF6D00)
+            com.example.pet.PetKind.FROST -> androidx.compose.ui.graphics.Color(0xFF4FC3F7)
+            com.example.pet.PetKind.KITSU -> androidx.compose.ui.graphics.Color(0xFFFFAB40)
+            com.example.pet.PetKind.GEMMY -> androidx.compose.ui.graphics.Color(0xFFE040FB)
+            com.example.pet.PetKind.BEEP -> androidx.compose.ui.graphics.Color(0xFF00E676)
+            com.example.pet.PetKind.MOCHI -> androidx.compose.ui.graphics.Color(0xFFFF80AB)
+            com.example.pet.PetKind.MIST -> androidx.compose.ui.graphics.Color(0xFFB388FF)
+            com.example.pet.PetKind.LOTL -> androidx.compose.ui.graphics.Color(0xFF18FFFF)
+            com.example.pet.PetKind.PACK -> androidx.compose.ui.graphics.Color(0xFFFFD54F)
+        }
+
+        // 1. Pet-specific footprint & particle trails
+        for (tp in chaos.trails) {
+            val tx = left + tp.x
+            val ty = top + tp.y
+            when (tp.kind) {
+                com.example.pet.PetKind.BEEP -> {
+                    val sz = 6.5f * density
+                    drawRect(
+                        color = themeColor.copy(alpha = tp.alpha * 0.78f),
+                        topLeft = androidx.compose.ui.geometry.Offset(tx - sz * 0.5f, ty - sz * 0.5f),
+                        size = androidx.compose.ui.geometry.Size(sz, sz)
+                    )
+                }
+                com.example.pet.PetKind.MOCHI,
+                com.example.pet.PetKind.KITSU -> {
+                    // Cute pawprint: main pad + 3 toe beans
+                    val padR = 3.6f * density
+                    val toeR = 1.6f * density
+                    drawCircle(themeColor.copy(alpha = tp.alpha * 0.7f), padR, androidx.compose.ui.geometry.Offset(tx, ty))
+                    drawCircle(themeColor.copy(alpha = tp.alpha * 0.7f), toeR, androidx.compose.ui.geometry.Offset(tx - 3.6f * density, ty - 4.2f * density))
+                    drawCircle(themeColor.copy(alpha = tp.alpha * 0.7f), toeR, androidx.compose.ui.geometry.Offset(tx, ty - 5.2f * density))
+                    drawCircle(themeColor.copy(alpha = tp.alpha * 0.7f), toeR, androidx.compose.ui.geometry.Offset(tx + 3.6f * density, ty - 4.2f * density))
+                }
+                com.example.pet.PetKind.FROST,
+                com.example.pet.PetKind.GEMMY -> {
+                    // Glowing crystal diamond
+                    val dSz = 5.5f * density
+                    withTransform({
+                        translate(tx, ty)
+                        rotate(45f, androidx.compose.ui.geometry.Offset.Zero)
+                    }) {
+                        drawRect(
+                            color = themeColor.copy(alpha = tp.alpha * 0.75f),
+                            topLeft = androidx.compose.ui.geometry.Offset(-dSz * 0.5f, -dSz * 0.5f),
+                            size = androidx.compose.ui.geometry.Size(dSz, dSz)
+                        )
+                    }
+                }
+                else -> {
+                    drawCircle(
+                        color = themeColor.copy(alpha = tp.alpha * 0.45f),
+                        radius = 6.2f * density,
+                        center = androidx.compose.ui.geometry.Offset(tx, ty)
+                    )
+                    drawCircle(
+                        color = themeColor.copy(alpha = tp.alpha * 0.8f),
+                        radius = 3.5f * density,
+                        center = androidx.compose.ui.geometry.Offset(tx, ty)
+                    )
+                }
+            }
+        }
+
+        // 2. Screen-edge Trampoline Pad (legs + bounce mat + neon rim)
+        if (chaos.trampolineActive) {
+            val tx = left + chaos.trampolineX
+            val ty = top + chaos.trampolineY
+            val pw = 58f * density
+            val ph = 11f * density
+            val legH = 12f * density
+            // Metal legs
+            drawLine(
+                color = androidx.compose.ui.graphics.Color(0xFFB0BEC5),
+                start = androidx.compose.ui.geometry.Offset(tx - pw * 0.36f, ty + ph * 0.35f),
+                end = androidx.compose.ui.geometry.Offset(tx - pw * 0.44f, ty + ph * 0.35f + legH),
+                strokeWidth = 3f * density,
+                cap = androidx.compose.ui.graphics.StrokeCap.Round
+            )
+            drawLine(
+                color = androidx.compose.ui.graphics.Color(0xFFB0BEC5),
+                start = androidx.compose.ui.geometry.Offset(tx + pw * 0.36f, ty + ph * 0.35f),
+                end = androidx.compose.ui.geometry.Offset(tx + pw * 0.44f, ty + ph * 0.35f + legH),
+                strokeWidth = 3f * density,
+                cap = androidx.compose.ui.graphics.StrokeCap.Round
+            )
+            // Outer neon frame & dark mat
+            drawRoundRect(
+                color = themeColor.copy(alpha = 0.92f),
+                topLeft = androidx.compose.ui.geometry.Offset(tx - pw * 0.5f, ty - ph * 0.5f),
+                size = androidx.compose.ui.geometry.Size(pw, ph),
+                cornerRadius = androidx.compose.ui.geometry.CornerRadius(ph * 0.5f, ph * 0.5f)
+            )
+            drawRoundRect(
+                color = androidx.compose.ui.graphics.Color(0xFF1F1635),
+                topLeft = androidx.compose.ui.geometry.Offset(tx - pw * 0.38f, ty - ph * 0.32f),
+                size = androidx.compose.ui.geometry.Size(pw * 0.76f, ph * 0.55f),
+                cornerRadius = androidx.compose.ui.geometry.CornerRadius(ph * 0.25f, ph * 0.25f)
+            )
+            drawArenaBanner("BOING!", tx, ty - 18f * density, density)
+        }
+
+        // 3. Left & Right Swirling Gravity Portals
+        if (chaos.portalsActive) {
+            val pulse = 1f + 0.14f * kotlin.math.sin(chaos.portalPhase * 2f * Math.PI.toFloat())
+            val prW = 14f * density * pulse
+            val prH = 42f * density * pulse
+            val lx = left + 2f * density
+            val ly = top + chaos.portalLeftY - prH * 0.5f
+            val rx = viewWidth - prW - 2f * density
+            val ry = top + chaos.portalRightY - prH * 0.5f
+            // Left Blue Portal
+            drawOval(androidx.compose.ui.graphics.Color(0xFF40C4FF).copy(alpha = 0.38f), androidx.compose.ui.geometry.Offset(lx - 3f * density, ly - 4f * density), androidx.compose.ui.geometry.Size(prW + 6f * density, prH + 8f * density))
+            drawOval(androidx.compose.ui.graphics.Color(0xFF00B0FF).copy(alpha = 0.85f), androidx.compose.ui.geometry.Offset(lx, ly), androidx.compose.ui.geometry.Size(prW, prH))
+            drawOval(androidx.compose.ui.graphics.Color.White.copy(alpha = 0.85f), androidx.compose.ui.geometry.Offset(lx + prW * 0.25f, ly + prH * 0.2f), androidx.compose.ui.geometry.Size(prW * 0.5f, prH * 0.6f), style = androidx.compose.ui.graphics.drawscope.Stroke(width = 2f * density))
+            // Right Orange Portal
+            drawOval(androidx.compose.ui.graphics.Color(0xFFFF9100).copy(alpha = 0.38f), androidx.compose.ui.geometry.Offset(rx - 3f * density, ry - 4f * density), androidx.compose.ui.geometry.Size(prW + 6f * density, prH + 8f * density))
+            drawOval(androidx.compose.ui.graphics.Color(0xFFFF6D00).copy(alpha = 0.85f), androidx.compose.ui.geometry.Offset(rx, ry), androidx.compose.ui.geometry.Size(prW, prH))
+            drawOval(androidx.compose.ui.graphics.Color.White.copy(alpha = 0.85f), androidx.compose.ui.geometry.Offset(rx + prW * 0.25f, ry + prH * 0.2f), androidx.compose.ui.geometry.Size(prW * 0.5f, prH * 0.6f), style = androidx.compose.ui.graphics.drawscope.Stroke(width = 2f * density))
+        }
+
+        // 4. Gravity Magnet / Rotating Black Hole Vortex
+        if (chaos.magnetActive) {
+            val mx = left + chaos.magnetX
+            val my = top + chaos.magnetY
+            withTransform({
+                translate(mx, my)
+                rotate(chaos.magnetRotDeg, androidx.compose.ui.geometry.Offset.Zero)
+            }) {
+                drawCircle(
+                    color = themeColor.copy(alpha = 0.32f),
+                    radius = 36f * density,
+                    center = androidx.compose.ui.geometry.Offset.Zero
+                )
+                for (arm in 0 until 4) {
+                    val ang = (arm * 90f) * (Math.PI.toFloat() / 180f)
+                    drawLine(
+                        color = androidx.compose.ui.graphics.Color.White.copy(alpha = 0.82f),
+                        start = androidx.compose.ui.geometry.Offset(kotlin.math.cos(ang) * 10f * density, kotlin.math.sin(ang) * 10f * density),
+                        end = androidx.compose.ui.geometry.Offset(kotlin.math.cos(ang + 0.55f) * 32f * density, kotlin.math.sin(ang + 0.55f) * 32f * density),
+                        strokeWidth = 2.6f * density,
+                        cap = androidx.compose.ui.graphics.StrokeCap.Round
+                    )
+                }
+            }
+            drawCircle(
+                color = androidx.compose.ui.graphics.Color(0xFF120A24),
+                radius = 15f * density,
+                center = androidx.compose.ui.geometry.Offset(mx, my)
+            )
+            drawCircle(
+                color = themeColor,
+                radius = 17f * density,
+                center = androidx.compose.ui.geometry.Offset(mx, my),
+                style = androidx.compose.ui.graphics.drawscope.Stroke(width = 2.2f * density)
+            )
+        }
+
+        // 5. Earthquake Concentric Shockwave Rings + Ground Cracks
+        if (chaos.shockwaveActive && chaos.shockwaveAlpha > 0f) {
+            val sx = left + chaos.shockwaveX
+            val sy = top + chaos.shockwaveY
+            drawCircle(
+                color = themeColor.copy(alpha = chaos.shockwaveAlpha * 0.85f),
+                radius = chaos.shockwaveRadius,
+                center = androidx.compose.ui.geometry.Offset(sx, sy),
+                style = androidx.compose.ui.graphics.drawscope.Stroke(width = 4.5f * density)
+            )
+            drawCircle(
+                color = androidx.compose.ui.graphics.Color.White.copy(alpha = chaos.shockwaveAlpha * 0.65f),
+                radius = chaos.shockwaveRadius * 0.68f,
+                center = androidx.compose.ui.geometry.Offset(sx, sy),
+                style = androidx.compose.ui.graphics.drawscope.Stroke(width = 2.5f * density)
+            )
+        }
+
+        // 6. Tornado Swirling Funnel Rings
+        if (chaos.tornadoActive) {
+            val tx = left + chaos.tornadoX
+            val ty = top + chaos.tornadoY
+            for (ring in 0 until 4) {
+                val frac = ring / 3f
+                val rw = (22f + frac * 22f) * density
+                val rh = (8f + frac * 4f) * density
+                val wobble = kotlin.math.sin((chaos.tornadoPhase + frac) * 2f * Math.PI.toFloat()) * 6f * density
+                val ry = ty + (18f - frac * 38f) * density
+                drawOval(
+                    color = themeColor.copy(alpha = 0.62f - frac * 0.1f),
+                    topLeft = androidx.compose.ui.geometry.Offset(tx - rw + wobble, ry - rh),
+                    size = androidx.compose.ui.geometry.Size(rw * 2f, rh * 2f),
+                    style = androidx.compose.ui.graphics.drawscope.Stroke(width = 2.4f * density)
+                )
+            }
+        }
+
+        // 7. Arcade Alien Saucer Targets, Dual-Core Laser Beams & Combo HUD
+        for (tgt in chaos.targets) {
+            val tx = left + tgt.x
+            val ty = top + tgt.y
+            val tr = tgt.radiusDp * density
+            // Glowing saucer dome + rim + eyes
+            drawCircle(
+                color = androidx.compose.ui.graphics.Color(0xFFFF5252).copy(alpha = 0.25f),
+                radius = tr * 1.25f,
+                center = androidx.compose.ui.geometry.Offset(tx, ty)
+            )
+            drawOval(
+                color = androidx.compose.ui.graphics.Color(0xFF7C4DFF),
+                topLeft = androidx.compose.ui.geometry.Offset(tx - tr * 0.6f, ty - tr * 0.85f),
+                size = androidx.compose.ui.geometry.Size(tr * 1.2f, tr * 0.9f)
+            )
+            drawOval(
+                color = androidx.compose.ui.graphics.Color(0xFFFF5252),
+                topLeft = androidx.compose.ui.geometry.Offset(tx - tr, ty - tr * 0.3f),
+                size = androidx.compose.ui.geometry.Size(tr * 2f, tr * 0.72f)
+            )
+            drawCircle(androidx.compose.ui.graphics.Color(0xFFFFEA00), tr * 0.16f, androidx.compose.ui.geometry.Offset(tx - tr * 0.45f, ty + tr * 0.05f))
+            drawCircle(androidx.compose.ui.graphics.Color(0xFFFFEA00), tr * 0.16f, androidx.compose.ui.geometry.Offset(tx, ty + tr * 0.08f))
+            drawCircle(androidx.compose.ui.graphics.Color(0xFFFFEA00), tr * 0.16f, androidx.compose.ui.geometry.Offset(tx + tr * 0.45f, ty + tr * 0.05f))
+        }
+        for (b in chaos.beams) {
+            drawLine(
+                color = androidx.compose.ui.graphics.Color(b.colorHex).copy(alpha = b.alpha * 0.65f),
+                start = androidx.compose.ui.geometry.Offset(left + b.x1, top + b.y1),
+                end = androidx.compose.ui.geometry.Offset(left + b.x2, top + b.y2),
+                strokeWidth = 7.5f * density,
+                cap = androidx.compose.ui.graphics.StrokeCap.Round
+            )
+            drawLine(
+                color = androidx.compose.ui.graphics.Color.White.copy(alpha = b.alpha),
+                start = androidx.compose.ui.geometry.Offset(left + b.x1, top + b.y1),
+                end = androidx.compose.ui.geometry.Offset(left + b.x2, top + b.y2),
+                strokeWidth = 2.6f * density,
+                cap = androidx.compose.ui.graphics.StrokeCap.Round
+            )
+        }
+        if (chaos.targets.isNotEmpty() || chaos.beams.isNotEmpty()) {
+            drawArenaBanner("👾 ARCADE COMBO x${chaos.comboCount}", left + viewWidth * 0.5f, top + 64f * density, density)
+        }
+    }
+
+    private fun androidx.compose.ui.graphics.drawscope.DrawScope.drawBuddyArena(
+        arena: com.example.companion.buddy.BuddyArenaState,
+        left: Float,
+        top: Float,
+        density: Float
+    ) {
+        when (arena.kind) {
+            com.example.companion.buddy.BuddyArenaKind.RACE_TRACK -> {
+                val xMin = left + min(arena.startX, arena.finishX) - 18f * density
+                val xMax = left + max(arena.startX, arena.finishX) + 18f * density
+                val yTop = top + min(arena.lane1Y, arena.lane2Y) - 28f * density
+                val yBot = top + max(arena.lane1Y, arena.lane2Y) + 28f * density
+                val yMid = (yTop + yBot) * 0.5f
+
+                // Track surface
+                drawRoundRect(
+                    color = androidx.compose.ui.graphics.Color(0xFF1F1635).copy(alpha = 0.55f),
+                    topLeft = androidx.compose.ui.geometry.Offset(xMin, yTop),
+                    size = androidx.compose.ui.geometry.Size(xMax - xMin, yBot - yTop),
+                    cornerRadius = androidx.compose.ui.geometry.CornerRadius(14f * density, 14f * density)
+                )
+                drawRoundRect(
+                    color = androidx.compose.ui.graphics.Color.White.copy(alpha = 0.65f),
+                    topLeft = androidx.compose.ui.geometry.Offset(xMin, yTop),
+                    size = androidx.compose.ui.geometry.Size(xMax - xMin, yBot - yTop),
+                    cornerRadius = androidx.compose.ui.geometry.CornerRadius(14f * density, 14f * density),
+                    style = androidx.compose.ui.graphics.drawscope.Stroke(width = 2f * density)
+                )
+                // Center dashed lane divider
+                drawLine(
+                    color = androidx.compose.ui.graphics.Color.White.copy(alpha = 0.65f),
+                    start = androidx.compose.ui.geometry.Offset(xMin + 10f * density, yMid),
+                    end = androidx.compose.ui.geometry.Offset(xMax - 10f * density, yMid),
+                    strokeWidth = 2f * density,
+                    pathEffect = androidx.compose.ui.graphics.PathEffect.dashPathEffect(floatArrayOf(12f * density, 10f * density), 0f)
+                )
+                // Start line (green)
+                val sx = left + arena.startX
+                drawLine(
+                    color = androidx.compose.ui.graphics.Color(0xFF00E676),
+                    start = androidx.compose.ui.geometry.Offset(sx, yTop + 4f * density),
+                    end = androidx.compose.ui.geometry.Offset(sx, yBot - 4f * density),
+                    strokeWidth = 4f * density
+                )
+                // Checkered Finish line
+                val fx = left + arena.finishX
+                val sq = 7f * density
+                val rows = ((yBot - yTop) / sq).toInt().coerceAtLeast(4)
+                for (r in 0 until rows) {
+                    for (c in 0..1) {
+                        val isWhite = (r + c) % 2 == 0
+                        drawRect(
+                            color = if (isWhite) androidx.compose.ui.graphics.Color.White else androidx.compose.ui.graphics.Color(0xFF181818),
+                            topLeft = androidx.compose.ui.geometry.Offset(fx - sq + c * sq, yTop + r * sq),
+                            size = androidx.compose.ui.geometry.Size(sq, sq)
+                        )
+                    }
+                }
+                drawArenaBanner(arena.bannerText, (xMin + xMax) * 0.5f, yTop - 16f * density, density)
+            }
+
+            com.example.companion.buddy.BuddyArenaKind.FOOTBALL_PITCH -> {
+                val lgx = left + arena.leftGoalX
+                val rgx = left + arena.rightGoalX
+                val gTop = top + arena.goalTopY
+                val gBot = top + arena.goalBottomY
+                val pTop = gTop - 24f * density
+                val pBot = gBot + 24f * density
+                val midX = (lgx + rgx) * 0.5f
+                val midY = (gTop + gBot) * 0.5f
+
+                // Pitch surface
+                drawRoundRect(
+                    color = androidx.compose.ui.graphics.Color(0xFF1B5E20).copy(alpha = 0.40f),
+                    topLeft = androidx.compose.ui.geometry.Offset(lgx, pTop),
+                    size = androidx.compose.ui.geometry.Size(rgx - lgx, pBot - pTop),
+                    cornerRadius = androidx.compose.ui.geometry.CornerRadius(12f * density, 12f * density)
+                )
+                drawRoundRect(
+                    color = androidx.compose.ui.graphics.Color.White.copy(alpha = 0.65f),
+                    topLeft = androidx.compose.ui.geometry.Offset(lgx, pTop),
+                    size = androidx.compose.ui.geometry.Size(rgx - lgx, pBot - pTop),
+                    cornerRadius = androidx.compose.ui.geometry.CornerRadius(12f * density, 12f * density),
+                    style = androidx.compose.ui.graphics.drawscope.Stroke(width = 2f * density)
+                )
+                // Halfway line + center circle
+                drawLine(
+                    color = androidx.compose.ui.graphics.Color.White.copy(alpha = 0.55f),
+                    start = androidx.compose.ui.geometry.Offset(midX, pTop),
+                    end = androidx.compose.ui.geometry.Offset(midX, pBot),
+                    strokeWidth = 2f * density
+                )
+                drawCircle(
+                    color = androidx.compose.ui.graphics.Color.White.copy(alpha = 0.55f),
+                    radius = 28f * density,
+                    center = androidx.compose.ui.geometry.Offset(midX, midY),
+                    style = androidx.compose.ui.graphics.drawscope.Stroke(width = 2f * density)
+                )
+                // Left & Right Goalposts + Net
+                val goalW = 16f * density
+                // Left goal
+                drawRect(
+                    color = androidx.compose.ui.graphics.Color.White.copy(alpha = 0.22f),
+                    topLeft = androidx.compose.ui.geometry.Offset(lgx - goalW, gTop),
+                    size = androidx.compose.ui.geometry.Size(goalW, gBot - gTop)
+                )
+                drawRect(
+                    color = androidx.compose.ui.graphics.Color.White,
+                    topLeft = androidx.compose.ui.geometry.Offset(lgx - goalW, gTop),
+                    size = androidx.compose.ui.geometry.Size(goalW, gBot - gTop),
+                    style = androidx.compose.ui.graphics.drawscope.Stroke(width = 3f * density)
+                )
+                // Right goal
+                drawRect(
+                    color = androidx.compose.ui.graphics.Color.White.copy(alpha = 0.22f),
+                    topLeft = androidx.compose.ui.geometry.Offset(rgx, gTop),
+                    size = androidx.compose.ui.geometry.Size(goalW, gBot - gTop)
+                )
+                drawRect(
+                    color = androidx.compose.ui.graphics.Color.White,
+                    topLeft = androidx.compose.ui.geometry.Offset(rgx, gTop),
+                    size = androidx.compose.ui.geometry.Size(goalW, gBot - gTop),
+                    style = androidx.compose.ui.graphics.drawscope.Stroke(width = 3f * density)
+                )
+                val header = "${arena.scoreLeft} - ${arena.scoreRight}  ${arena.bannerText}"
+                drawArenaBanner(header, midX, pTop - 16f * density, density)
+            }
+
+            com.example.companion.buddy.BuddyArenaKind.TUG_OF_WAR -> {
+                val lx = left + arena.ropeLeftX
+                val ly = top + arena.ropeLeftY
+                val rx = left + arena.ropeRightX
+                val ry = top + arena.ropeRightY
+                val kx = left + arena.ropeKnotX
+                val ky = (ly + ry) * 0.5f
+                val cx = left + arena.ropeCenterX
+
+                // Center & win threshold lines
+                drawLine(
+                    color = androidx.compose.ui.graphics.Color.White.copy(alpha = 0.65f),
+                    start = androidx.compose.ui.geometry.Offset(cx, ky - 32f * density),
+                    end = androidx.compose.ui.geometry.Offset(cx, ky + 32f * density),
+                    strokeWidth = 2.5f * density
+                )
+                drawLine(
+                    color = androidx.compose.ui.graphics.Color(0xFFFF5252).copy(alpha = 0.7f),
+                    start = androidx.compose.ui.geometry.Offset(cx - arena.ropeWinOffset, ky - 22f * density),
+                    end = androidx.compose.ui.geometry.Offset(cx - arena.ropeWinOffset, ky + 22f * density),
+                    strokeWidth = 2f * density
+                )
+                drawLine(
+                    color = androidx.compose.ui.graphics.Color(0xFF40C4FF).copy(alpha = 0.7f),
+                    start = androidx.compose.ui.geometry.Offset(cx + arena.ropeWinOffset, ky - 22f * density),
+                    end = androidx.compose.ui.geometry.Offset(cx + arena.ropeWinOffset, ky + 22f * density),
+                    strokeWidth = 2f * density
+                )
+                // Braided rope
+                drawLine(
+                    color = androidx.compose.ui.graphics.Color(0xFFD7A86E),
+                    start = androidx.compose.ui.geometry.Offset(lx, ly),
+                    end = androidx.compose.ui.geometry.Offset(rx, ry),
+                    strokeWidth = 5.5f * density,
+                    cap = androidx.compose.ui.graphics.StrokeCap.Round
+                )
+                drawLine(
+                    color = androidx.compose.ui.graphics.Color(0xFF8D5524),
+                    start = androidx.compose.ui.geometry.Offset(lx, ly),
+                    end = androidx.compose.ui.geometry.Offset(rx, ry),
+                    strokeWidth = 2.2f * density,
+                    pathEffect = androidx.compose.ui.graphics.PathEffect.dashPathEffect(floatArrayOf(8f * density, 6f * density), 0f)
+                )
+                // Red center ribbon
+                drawCircle(
+                    color = androidx.compose.ui.graphics.Color(0xFFFF1744),
+                    radius = 7f * density,
+                    center = androidx.compose.ui.geometry.Offset(kx, ky)
+                )
+                drawArenaBanner(arena.bannerText, cx, ky - 44f * density, density)
+            }
+
+            com.example.companion.buddy.BuddyArenaKind.TAG_INDICATOR,
+            com.example.companion.buddy.BuddyArenaKind.COMIC_BURST -> {
+                drawArenaBanner(arena.bannerText, left + arena.trophyX, top + arena.trophyY, density)
+            }
+
+            com.example.companion.buddy.BuddyArenaKind.NONE -> Unit
+        }
+        if (arena.showTrophy) {
+            drawArenaBanner("🏆", left + arena.trophyX, top + arena.trophyY, density)
+        }
+    }
+
+    private fun androidx.compose.ui.graphics.drawscope.DrawScope.drawArenaBanner(
+        text: String,
+        cx: Float,
+        cy: Float,
+        density: Float
+    ) {
+        if (text.isBlank()) return
+        val paint = android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG).apply {
+            color = android.graphics.Color.WHITE
+            textSize = 13.5f * density
+            textAlign = android.graphics.Paint.Align.CENTER
+            typeface = android.graphics.Typeface.DEFAULT_BOLD
+        }
+        val tw = paint.measureText(text)
+        val padX = 12f * density
+        val padY = 8f * density
+        val boxW = tw + padX * 2f
+        val boxH = 24f * density
+        drawRoundRect(
+            color = androidx.compose.ui.graphics.Color(0xFF1A102E).copy(alpha = 0.85f),
+            topLeft = androidx.compose.ui.geometry.Offset(cx - boxW * 0.5f, cy - boxH * 0.5f),
+            size = androidx.compose.ui.geometry.Size(boxW, boxH),
+            cornerRadius = androidx.compose.ui.geometry.CornerRadius(12f * density, 12f * density)
+        )
+        drawRoundRect(
+            color = androidx.compose.ui.graphics.Color(0xFFFFD54F).copy(alpha = 0.85f),
+            topLeft = androidx.compose.ui.geometry.Offset(cx - boxW * 0.5f, cy - boxH * 0.5f),
+            size = androidx.compose.ui.geometry.Size(boxW, boxH),
+            cornerRadius = androidx.compose.ui.geometry.CornerRadius(12f * density, 12f * density),
+            style = androidx.compose.ui.graphics.drawscope.Stroke(width = 1.5f * density)
+        )
+        val fm = paint.fontMetrics
+        val baseline = cy - (fm.ascent + fm.descent) * 0.5f
+        drawContext.canvas.nativeCanvas.drawText(text, cx, baseline, paint)
+    }
+
+    private fun androidx.compose.ui.graphics.drawscope.DrawScope.drawBuddyToy(
+        toy: com.example.companion.buddy.BuddyToyState,
+        left: Float,
+        top: Float,
+        cx: Float,
+        cy: Float,
+        density: Float
+    ) {
+        val rad = toy.radiusDp * density
+        // Render motion / yarn thread trail
+        if (toy.trailPoints.size >= 2) {
+            val trailColor = when (toy.kind) {
+                com.example.companion.buddy.BuddyToyKind.YARN_BALL -> androidx.compose.ui.graphics.Color(0xFFFF80AB)
+                com.example.companion.buddy.BuddyToyKind.STAR_DISC -> androidx.compose.ui.graphics.Color(0xFFFFD54F)
+                else -> androidx.compose.ui.graphics.Color.White
+            }
+            for (i in 1 until toy.trailPoints.size) {
+                val alpha = (i.toFloat() / toy.trailPoints.size) * 0.72f
+                val p0 = toy.trailPoints[i - 1]
+                val p1 = toy.trailPoints[i]
+                drawLine(
+                    color = trailColor.copy(alpha = alpha),
+                    start = androidx.compose.ui.geometry.Offset(left + p0.first, top + p0.second),
+                    end = androidx.compose.ui.geometry.Offset(left + p1.first, top + p1.second),
+                    strokeWidth = (if (toy.kind == com.example.companion.buddy.BuddyToyKind.YARN_BALL) 3.2f else 4.5f) * density,
+                    cap = androidx.compose.ui.graphics.StrokeCap.Round
+                )
+            }
+        }
+        // Soft ground shadow
+        drawOval(
+            color = androidx.compose.ui.graphics.Color.Black.copy(alpha = 0.18f),
+            topLeft = androidx.compose.ui.geometry.Offset(cx - rad * 0.85f, cy + rad * 0.9f),
+            size = androidx.compose.ui.geometry.Size(rad * 1.7f, rad * 0.42f)
+        )
+        withTransform({
+            translate(cx, cy)
+            rotate(toy.rotDeg, androidx.compose.ui.geometry.Offset.Zero)
+        }) {
+            when (toy.kind) {
+                com.example.companion.buddy.BuddyToyKind.SOCCER_BALL -> {
+                    drawCircle(androidx.compose.ui.graphics.Color.White, radius = rad, center = androidx.compose.ui.geometry.Offset.Zero)
+                    drawCircle(
+                        color = androidx.compose.ui.graphics.Color(0xFF222222),
+                        radius = rad,
+                        center = androidx.compose.ui.geometry.Offset.Zero,
+                        style = androidx.compose.ui.graphics.drawscope.Stroke(width = 1.6f * density)
+                    )
+                    // Center pentagon patch + 5 outer patches
+                    drawCircle(androidx.compose.ui.graphics.Color(0xFF222222), radius = rad * 0.34f, center = androidx.compose.ui.geometry.Offset.Zero)
+                    for (k in 0 until 5) {
+                        val ang = (k * 72f) * (Math.PI.toFloat() / 180f)
+                        drawCircle(
+                            color = androidx.compose.ui.graphics.Color(0xFF222222),
+                            radius = rad * 0.22f,
+                            center = androidx.compose.ui.geometry.Offset(
+                                kotlin.math.cos(ang) * rad * 0.78f,
+                                kotlin.math.sin(ang) * rad * 0.78f
+                            )
+                        )
+                    }
+                }
+                com.example.companion.buddy.BuddyToyKind.YARN_BALL -> {
+                    drawCircle(androidx.compose.ui.graphics.Color(0xFFFF6B9D), radius = rad, center = androidx.compose.ui.geometry.Offset.Zero)
+                    drawCircle(
+                        color = androidx.compose.ui.graphics.Color(0xFFAD1457),
+                        radius = rad,
+                        center = androidx.compose.ui.geometry.Offset.Zero,
+                        style = androidx.compose.ui.graphics.drawscope.Stroke(width = 1.5f * density)
+                    )
+                    for (k in -1..1) {
+                        drawLine(
+                            color = androidx.compose.ui.graphics.Color(0xFFFFC1E3),
+                            start = androidx.compose.ui.geometry.Offset(-rad * 0.7f, k * rad * 0.35f),
+                            end = androidx.compose.ui.geometry.Offset(rad * 0.7f, -k * rad * 0.25f),
+                            strokeWidth = 1.8f * density
+                        )
+                    }
+                }
+                com.example.companion.buddy.BuddyToyKind.STAR_DISC -> {
+                    drawCircle(androidx.compose.ui.graphics.Color(0xFFFFD54F), radius = rad, center = androidx.compose.ui.geometry.Offset.Zero)
+                    drawCircle(androidx.compose.ui.graphics.Color(0xFFFF8F00), radius = rad * 0.55f, center = androidx.compose.ui.geometry.Offset.Zero)
+                    drawCircle(
+                        color = androidx.compose.ui.graphics.Color(0xFFE65100),
+                        radius = rad,
+                        center = androidx.compose.ui.geometry.Offset.Zero,
+                        style = androidx.compose.ui.graphics.drawscope.Stroke(width = 1.5f * density)
+                    )
+                }
+                com.example.companion.buddy.BuddyToyKind.BEACH_BALL -> {
+                    drawCircle(androidx.compose.ui.graphics.Color(0xFF4FC3F7), radius = rad, center = androidx.compose.ui.geometry.Offset.Zero)
+                    drawCircle(androidx.compose.ui.graphics.Color(0xFFFFEE58), radius = rad * 0.55f, center = androidx.compose.ui.geometry.Offset.Zero)
+                }
+                com.example.companion.buddy.BuddyToyKind.COOKIE_TREAT -> {
+                    val scale = when (toy.biteStage) {
+                        0 -> 1.0f
+                        1 -> 0.72f
+                        else -> 0.44f
+                    }
+                    val cr = rad * scale
+                    drawCircle(androidx.compose.ui.graphics.Color(0xFFD79B5B), radius = cr, center = androidx.compose.ui.geometry.Offset.Zero)
+                    drawCircle(
+                        color = androidx.compose.ui.graphics.Color(0xFF8D5524),
+                        radius = cr,
+                        center = androidx.compose.ui.geometry.Offset.Zero,
+                        style = androidx.compose.ui.graphics.drawscope.Stroke(width = 1.6f * density)
+                    )
+                    // Chocolate chips
+                    val chip = cr * 0.16f
+                    drawCircle(androidx.compose.ui.graphics.Color(0xFF4E2A14), radius = chip, center = androidx.compose.ui.geometry.Offset(-cr * 0.35f, -cr * 0.25f))
+                    drawCircle(androidx.compose.ui.graphics.Color(0xFF4E2A14), radius = chip, center = androidx.compose.ui.geometry.Offset(cr * 0.32f, -cr * 0.18f))
+                    drawCircle(androidx.compose.ui.graphics.Color(0xFF4E2A14), radius = chip, center = androidx.compose.ui.geometry.Offset(0f, cr * 0.34f))
+                }
             }
         }
     }
@@ -1175,8 +2078,12 @@ internal class PetOverlayManager(
      * Tracks raw screen coordinates so dragging works smoothly even while the window itself moves.
      */
     @SuppressLint("ViewConstructor")
-    private inner class PetTouchFrame(context: Context, private val ses: Session) : FrameLayout(context) {
-        private val sim = ses.sim
+    private inner class PetTouchFrame(
+        context: Context,
+        private val ses: Session,
+        private val isBuddy: Boolean = false
+    ) : FrameLayout(context) {
+        private val sim: PetSim get() = if (isBuddy) ses.buddySim!! else ses.sim
         private val vc = ViewConfiguration.get(context)
         private val slop = vc.scaledTouchSlop.toFloat()
         private val doubleTapSlop = vc.scaledDoubleTapSlop.toFloat()
@@ -1211,7 +2118,7 @@ internal class PetOverlayManager(
         override fun onTouchEvent(e: MotionEvent): Boolean {
             when (e.actionMasked) {
                 MotionEvent.ACTION_DOWN -> {
-                    if (!ses.onBody(e.x, e.y)) return false
+                    if (if (isBuddy) !ses.onBuddyBody(e.x, e.y) else !ses.onBody(e.x, e.y)) return false
                     downX = e.rawX
                     downY = e.rawY
                     lastX = downX
@@ -1224,11 +2131,12 @@ internal class PetOverlayManager(
                         tapPending = false
                         if (!secondTap) sim.onTap(downZone)
                     }
-                    downZone = sim.classifyTouchZone(e.x + ses.frame[0], e.y + ses.frame[1])
+                    val frameArr = if (isBuddy) ses.buddyFrame else ses.frame
+                    downZone = sim.classifyTouchZone(e.x + frameArr[0], e.y + frameArr[1])
                     tracker?.recycle()
                     tracker = VelocityTracker.obtain()
                     track(e)
-                    sim.onPress(ses.side(e.x), downZone)
+                    sim.onPress(if (isBuddy) ses.buddySide(e.x) else ses.side(e.x), downZone)
                     postDelayed(longPress, ViewConfiguration.getLongPressTimeout().toLong())
                 }
                 MotionEvent.ACTION_MOVE -> {
@@ -1254,7 +2162,7 @@ internal class PetOverlayManager(
                             val t = tracker
                             t?.computeCurrentVelocity(1000)
                             sim.onDragEnd(t?.xVelocity ?: 0f, t?.yVelocity ?: 0f)
-                            persistPosition(ses)
+                            if (!isBuddy) persistPosition(ses)
                         }
                         longFired -> Unit
                         secondTap -> {

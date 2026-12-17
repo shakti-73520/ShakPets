@@ -258,6 +258,20 @@ internal fun MediaDanceCard(
                 testTag = "switch_dance_screen_off",
                 onCheckedChange = { v -> onUpdate { it.copy(companion = it.companion.copy(danceWhenScreenOff = v)) } }
             )
+            PetSwitchRow(
+                title = "Dance workout heat",
+                subtitle = "Builds warm blush, steam particles, and heat atmosphere during energetic dancing.",
+                checked = c.danceHeatEnabled,
+                testTag = "switch_dance_heat",
+                onCheckedChange = { v -> onUpdate { it.copy(companion = it.companion.copy(danceHeatEnabled = v)) } }
+            )
+            PetSwitchRow(
+                title = "Potty break while dancing",
+                subtitle = "Allows occasional pee breaks after sustained heavy dancing.",
+                checked = c.dancePeeEnabled,
+                testTag = "switch_dance_pee",
+                onCheckedChange = { v -> onUpdate { it.copy(companion = it.companion.copy(dancePeeEnabled = v)) } }
+            )
         }
 
         Spacer(Modifier.height(10.dp))

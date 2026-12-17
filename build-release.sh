@@ -12,8 +12,16 @@
 #
 set -euo pipefail
 
+is_termux_android() {
+  [[ "$(uname -o 2>/dev/null || true)" == "Android" || -n "${TERMUX_VERSION:-}" || -d "/data/user/0/ai.antigem/files/usr" ]]
+}
+
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-TOOLS_DIR="$ROOT_DIR/.build-tools"
+if is_termux_android; then
+  TOOLS_DIR="${TOOLS_DIR:-$HOME/.shakpets-build-tools}"
+else
+  TOOLS_DIR="${TOOLS_DIR:-$ROOT_DIR/.build-tools}"
+fi
 KEYSTORE_FILE="${KEYSTORE_PATH:-$ROOT_DIR/my-upload-key.jks}"
 KEY_ALIAS="upload"
 # Persistent non-interactive release signing password (can be overridden via env vars).
@@ -53,6 +61,10 @@ download_file() {
 ensure_java() {
   if command -v java >/dev/null 2>&1 && command -v keytool >/dev/null 2>&1; then
     return 0
+  fi
+
+  if is_termux_android; then
+    die "JDK 17+ (java/keytool) not found on Termux/Android. Please install 'openjdk-17' (e.g. pkg install openjdk-17) and re-run."
   fi
 
   # Check common system JVM paths
@@ -130,7 +142,8 @@ ensure_android_sdk() {
     "$sdk/cmdline-tools/latest/bin/sdkmanager" \
     "$sdk/cmdline-tools/bin/sdkmanager" \
     "$sdk/tools/bin/sdkmanager"; do
-    if [[ -x "$cand" ]]; then
+    if [[ -f "$cand" ]]; then
+      chmod +x "$(dirname "$cand")"/* 2>/dev/null || true
       sdkmanager="$cand"
       break
     fi
@@ -154,11 +167,16 @@ ensure_android_sdk() {
     mv "$sdk/cmdline-tools/tmp-extract/cmdline-tools" "$sdk/cmdline-tools/latest"
     rm -rf "$sdk/cmdline-tools/tmp-extract" "$tmp_zip"
     sdkmanager="$sdk/cmdline-tools/latest/bin/sdkmanager"
+    chmod +x "$sdk/cmdline-tools/latest/bin/"* 2>/dev/null || true
   fi
 
   log "Accepting Android SDK licenses and installing required SDK components..."
   yes | "$sdkmanager" --sdk_root="$sdk" --licenses >/dev/null 2>&1 || true
-  "$sdkmanager" --sdk_root="$sdk" "platform-tools" "build-tools;36.0.0" "platforms;android-36"
+  if is_termux_android; then
+    "$sdkmanager" --sdk_root="$sdk" "build-tools;36.0.0" "platforms;android-36"
+  else
+    "$sdkmanager" --sdk_root="$sdk" "platform-tools" "build-tools;36.0.0" "platforms;android-36"
+  fi
   # Also attempt minor revision 36.1 if available in the channel
   "$sdkmanager" --sdk_root="$sdk" "platforms;android-36.1" >/dev/null 2>&1 || true
 }
@@ -166,13 +184,13 @@ ensure_android_sdk() {
 # 3. Ensure Gradle wrapper is present and executable
 ensure_gradle() {
   if [[ -f "$ROOT_DIR/gradlew" ]]; then
-    chmod +x "$ROOT_DIR/gradlew"
-    GRADLE_CMD="$ROOT_DIR/gradlew"
+    chmod +x "$ROOT_DIR/gradlew" 2>/dev/null || true
+    GRADLE_CMD=(bash "$ROOT_DIR/gradlew")
     return 0
   fi
 
   if command -v gradle >/dev/null 2>&1; then
-    GRADLE_CMD="gradle"
+    GRADLE_CMD=(gradle)
     return 0
   fi
 
@@ -202,7 +220,7 @@ ensure_gradle() {
   existing_bin="$(find "$gradle_home" -maxdepth 3 -name gradle -type f | head -n 1)"
   [[ -n "$existing_bin" ]] || die "Failed to locate gradle binary after extraction."
   chmod +x "$existing_bin"
-  GRADLE_CMD="$existing_bin"
+  GRADLE_CMD=("$existing_bin")
 }
 
 # 4. Ensure persistent release keystore exists (never delete or overwrite!)
@@ -233,8 +251,19 @@ build_release_apk() {
   export STORE_PASSWORD="$STORE_PASS"
   export KEY_PASSWORD="$KEY_PASS"
 
+  local gradle_args=(--no-daemon :app:assembleRelease)
+  if is_termux_android; then
+    local native_aapt2
+    native_aapt2="$(command -v aapt2 || true)"
+    if [[ -z "$native_aapt2" ]]; then
+      die "Native 'aapt2' not found on Termux/Android. Please install 'aapt2' (e.g. pkg install aapt2) and re-run."
+    fi
+    log "Using Termux native aapt2: $native_aapt2"
+    gradle_args+=("-Pandroid.aapt2FromMavenOverride=$native_aapt2")
+  fi
+
   log "Building signed release APK..."
-  (cd "$ROOT_DIR" && "$GRADLE_CMD" --no-daemon :app:assembleRelease)
+  (cd "$ROOT_DIR" && "${GRADLE_CMD[@]}" "${gradle_args[@]}")
 
   local built_apk="$ROOT_DIR/app/build/outputs/apk/release/app-release.apk"
   [[ -f "$built_apk" ]] || die "Expected release APK not found at $built_apk"
@@ -253,9 +282,10 @@ verify_apk() {
     apksigner_bin="$(find "$ANDROID_SDK_ROOT/build-tools" -maxdepth 2 -name apksigner -type f | sort -V | tail -n 1 || true)"
   fi
 
-  if [[ -n "$apksigner_bin" && -x "$apksigner_bin" ]]; then
+  if [[ -n "$apksigner_bin" && -f "$apksigner_bin" ]]; then
+    chmod +x "$apksigner_bin" 2>/dev/null || true
     log "Verifying APK signature with $apksigner_bin ..."
-    "$apksigner_bin" verify --print-certs "$FINAL_APK_PATH"
+    bash "$apksigner_bin" verify --print-certs "$FINAL_APK_PATH"
   elif command -v jarsigner >/dev/null 2>&1; then
     log "Verifying APK signature with jarsigner..."
     jarsigner -verify "$FINAL_APK_PATH"

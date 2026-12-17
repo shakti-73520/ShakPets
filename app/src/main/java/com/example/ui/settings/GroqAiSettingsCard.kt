@@ -336,6 +336,13 @@ internal fun GroqAiSettingsCard(
                 onCheckedChange = { v -> onUpdate { cur -> cur.copy(companion = cur.companion.copy(groq = cur.companion.groq.copy(livingReactionsEnabled = v))) } }
             )
             PetSwitchRow(
+                title = "Direct 2-Pet Buddy Actions",
+                subtitle = "Lets Groq AI choose what both pets do next (football, chat, dance, race, etc.).",
+                checked = groq.buddyDirectorEnabled,
+                testTag = "switch_groq_buddy_director",
+                onCheckedChange = { v -> onUpdate { cur -> cur.copy(companion = cur.companion.copy(groq = cur.companion.groq.copy(buddyDirectorEnabled = v))) } }
+            )
+            PetSwitchRow(
                 title = "Pause AI Calls in Battery Saver",
                 subtitle = "Automatically uses zero-network built-in pet speech when Power mode is Saver.",
                 checked = groq.avoidBatterySaver,

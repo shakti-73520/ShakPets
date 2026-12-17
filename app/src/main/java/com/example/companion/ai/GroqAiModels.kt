@@ -56,6 +56,7 @@ data class GroqAiSettings(
     val atmosphereReactionsEnabled: Boolean = true,
     val focusWellnessEnabled: Boolean = true,
     val livingReactionsEnabled: Boolean = true,
+    val buddyDirectorEnabled: Boolean = true,
     val minCooldownSec: Int = 90, // 30, 60, 90, 180, 300
     val avoidBatterySaver: Boolean = true
 ) {
@@ -79,6 +80,7 @@ data class GroqAiSettings(
         put("atm", atmosphereReactionsEnabled)
         put("foc", focusWellnessEnabled)
         put("liv", livingReactionsEnabled)
+        put("bDir", buddyDirectorEnabled)
         put("cd", minCooldownSec)
         put("sav", avoidBatterySaver)
     }
@@ -100,6 +102,7 @@ data class GroqAiSettings(
                 atmosphereReactionsEnabled = o.optBoolean("atm", true),
                 focusWellnessEnabled = o.optBoolean("foc", true),
                 livingReactionsEnabled = o.optBoolean("liv", true),
+                buddyDirectorEnabled = o.optBoolean("bDir", true),
                 minCooldownSec = o.optInt("cd", 90).coerceIn(20, 600),
                 avoidBatterySaver = o.optBoolean("sav", true)
             )
@@ -118,6 +121,12 @@ data class PetAiPromptContext(
     val isCharging: Boolean = false,
     val tempC: Float = 0f,
     val activeAtmosphereName: String? = null
+)
+
+data class BuddyAiDirective(
+    val action: com.example.companion.buddy.BuddyInteractionType,
+    val primaryLine: String? = null,
+    val buddyLine: String? = null
 )
 
 data class GroqTestResult(

@@ -65,6 +65,8 @@ class DanceChoreographyEngine(
     @Volatile
     private var simRef: PetSim? = null
     @Volatile
+    private var buddySimRef: PetSim? = null
+    @Volatile
     private var currentKind: PetKind = PetKind.GEMMY
     @Volatile
     private var currentSettings: PetSettings = PetSettings()
@@ -161,6 +163,14 @@ class DanceChoreographyEngine(
         if (sim == null) {
             stopAllLoops()
         }
+    }
+
+    internal fun attachBuddySim(buddySim: PetSim?) {
+        val prev = buddySimRef
+        if (prev != null && prev !== buddySim) {
+            mainHandler.post { prev.stopMusicChoreography() }
+        }
+        buddySimRef = buddySim
     }
 
     fun updateSettings(settings: PetSettings) {
@@ -471,6 +481,11 @@ class DanceChoreographyEngine(
             }
             sim.packStateOverride = null
             sim.poke()
+            buddySimRef?.let { bs ->
+                bs.stopMusicChoreography()
+                bs.packStateOverride = null
+                bs.poke()
+            }
         }
         val volPct = (currentMediaVolume() * 100f).roundToInt().coerceIn(0, 100)
         _metrics.value = MusicFrameMetrics(
@@ -1427,6 +1442,45 @@ class DanceChoreographyEngine(
                     beatPhaseHint = beatPhase
                 )
 
+                // Real-time 2-pet song-sync: buddy dances to the exact same local/media song beat!
+                val buddy = buddySimRef
+                val buddyCfg = settings.companion.buddy
+                if (buddy != null && buddyCfg.enabled && buddyCfg.dancingTogetherEnabled &&
+                    !buddy.held && !buddy.sleeping &&
+                    buddy.trick != Trick.BATHROOM_PEE && buddy.trick != Trick.BATHROOM_POOP
+                ) {
+                    buddy.wakeForCompanion()
+                    buddy.applyMusicBeat(
+                        hopPower = hop,
+                        squashKick = squashKick,
+                        tiltDeg = -tiltDeg,
+                        antennaDeg = -antDeg,
+                        legsDeg = -legDeg,
+                        poseVal = poseVal,
+                        armL = armR,
+                        armR = armL,
+                        bpmHz = bpmHz,
+                        speedFactor = speedFactor,
+                        styleHint = style.ordinal,
+                        freezeDurSec = freezeSec,
+                        triggerSpin = spin,
+                        stageDxDp = -stageDx,
+                        stageDyDp = stageDy,
+                        armWaveAmp = armWaveAmp,
+                        footLiftFreq = footFreq,
+                        footLiftAmp = footAmp,
+                        vocalPulse = vocalPulse,
+                        mouthShape = mouthShape,
+                        eyeMode = eyeMode,
+                        beatPhaseHint = beatPhase
+                    )
+                    if (isDrop && settings.power != PetPower.SAVER && buddy.petKind != PetKind.PACK && buddy.trick == Trick.NONE) {
+                        buddy.special()
+                    }
+                } else if (buddy != null && buddy.musicDancing) {
+                    buddy.stopMusicChoreography()
+                }
+
                 // Drop special trick & particle accents (throttled and respectful of Battery Saver)
                 if (isDrop && companion.specialOnDrops && nowMs - lastDropSpecialMs >= 4200L) {
                     lastDropSpecialMs = nowMs
@@ -1528,25 +1582,38 @@ class DanceChoreographyEngine(
         } else 400L
         lastHeatUpdateMs = nowMs
 
-        if (isEnergetic && mediaVolume > 0.15f) {
-            val delta = (stepMs / 1000f) * 0.022f * effectiveIntensity.coerceIn(0.6f, 1.5f)
-            danceHeatLevel = (danceHeatLevel + delta).coerceIn(0f, 1f)
-            accumulatedHeavyDanceMs += stepMs
-        } else {
-            danceHeatLevel = (danceHeatLevel - (stepMs / 1000f) * 0.015f).coerceIn(0f, 1f)
-        }
-        sim.danceHeatLevel = danceHeatLevel
-
-        if (danceHeatLevel >= 0.72f && (lastHeatTriggerMs == 0L || nowMs - lastHeatTriggerMs >= 45_000L)) {
-            lastHeatTriggerMs = nowMs
-            onOverDanceHeatTriggered?.invoke(danceHeatLevel)
-        }
-        if (accumulatedHeavyDanceMs >= 42_000L && (lastPeeTriggerMs == 0L || nowMs - lastPeeTriggerMs >= 120_000L)) {
-            if (forcePeeChanceForTest || Random.nextFloat() < 0.22f) {
-                lastPeeTriggerMs = nowMs
-                accumulatedHeavyDanceMs = 0L
-                onOverDancePeeTriggered?.invoke()
+        val companion = currentSettings.companion
+        if (companion.danceHeatEnabled) {
+            if (isEnergetic && mediaVolume > 0.15f) {
+                val delta = (stepMs / 1000f) * 0.022f * effectiveIntensity.coerceIn(0.6f, 1.5f)
+                danceHeatLevel = (danceHeatLevel + delta).coerceIn(0f, 1f)
+            } else {
+                danceHeatLevel = (danceHeatLevel - (stepMs / 1000f) * 0.015f).coerceIn(0f, 1f)
             }
+            sim.danceHeatLevel = danceHeatLevel
+
+            if (danceHeatLevel >= 0.72f && (lastHeatTriggerMs == 0L || nowMs - lastHeatTriggerMs >= 45_000L)) {
+                lastHeatTriggerMs = nowMs
+                onOverDanceHeatTriggered?.invoke(danceHeatLevel)
+            }
+        } else {
+            danceHeatLevel = 0f
+            sim.danceHeatLevel = 0f
+        }
+
+        if (companion.dancePeeEnabled) {
+            if (isEnergetic && mediaVolume > 0.15f) {
+                accumulatedHeavyDanceMs += stepMs
+            }
+            if (accumulatedHeavyDanceMs >= 42_000L && (lastPeeTriggerMs == 0L || nowMs - lastPeeTriggerMs >= 120_000L)) {
+                if (forcePeeChanceForTest || Random.nextFloat() < 0.22f) {
+                    lastPeeTriggerMs = nowMs
+                    accumulatedHeavyDanceMs = 0L
+                    onOverDancePeeTriggered?.invoke()
+                }
+            }
+        } else {
+            accumulatedHeavyDanceMs = 0L
         }
     }
 

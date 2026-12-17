@@ -140,6 +140,7 @@ data class PetSettings(
     val opacity: Float = 1f,
     val activity: Int = 2,
     val wander: Boolean = true,
+    val alwaysActiveLocomotion: Boolean = true,
     val sleepAfterS: Int = 50,
     val speech: Boolean = true,
     val bubbleTime: Float = 1f,
@@ -190,6 +191,7 @@ data class PetSettings(
             else -> 1f
         },
         wander = wander,
+        alwaysActiveLocomotion = alwaysActiveLocomotion,
         speech = speech,
         bubbleTime = bubbleTime,
         agentReact = agentReact,
@@ -205,6 +207,7 @@ data class PetSettings(
         put("opacity", opacity.toDouble())
         put("activity", activity)
         put("wander", wander)
+        put("alwaysActive", alwaysActiveLocomotion)
         put("sleepAfter", sleepAfterS)
         put("speech", speech)
         put("bubble", bubbleTime.toDouble())
@@ -287,6 +290,7 @@ data class PetSettings(
                     opacity = o.optDouble("opacity", 1.0).toFloat().coerceIn(OPACITIES.start, OPACITIES.endInclusive),
                     activity = o.optInt("activity", 2).coerceIn(0, 3),
                     wander = o.optBoolean("wander", true),
+                    alwaysActiveLocomotion = o.optBoolean("alwaysActive", true),
                     sleepAfterS = o.optInt("sleepAfter", 50).coerceAtLeast(0),
                     speech = o.optBoolean("speech", true),
                     bubbleTime = o.optDouble("bubble", 1.0).toFloat().coerceIn(0.5f, 2.5f),

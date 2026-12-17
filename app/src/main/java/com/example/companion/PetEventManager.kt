@@ -10,6 +10,8 @@ import com.example.companion.ai.GroqAiService
 import com.example.companion.atmosphere.ActiveAtmosphereState
 import com.example.companion.atmosphere.AtmosphereController
 import com.example.companion.atmosphere.AtmosphereTriggerEvent
+import com.example.companion.buddy.BuddyEcosystemController
+import com.example.companion.context.AppContextHandler
 import com.example.companion.life.LivingPetController
 import com.example.companion.life.LivingPetRuntimeState
 import com.example.companion.motion.LiveSensorTelemetry
@@ -66,6 +68,11 @@ object PetEventManager {
         private set
     var motionManager: PetMotionEventManager? = null
         private set
+    internal var appContextHandler: AppContextHandler? = null
+        private set
+    internal val buddyController = BuddyEcosystemController()
+    internal val chaosController = com.example.companion.chaos.ChaosEngineController()
+    private var boundPrimarySim: PetSim? = null
 
     private val _batteryStatus = MutableStateFlow(BatteryStatusSnapshot())
     val batteryStatus: StateFlow<BatteryStatusSnapshot> = _batteryStatus.asStateFlow()
@@ -84,6 +91,7 @@ object PetEventManager {
         val app = context.applicationContext
         appContext = app
         PetPreferences.init(app)
+        com.example.companion.sound.PetSoundEngine.init(app)
         val rc = PetReactionController(app, priorityResolver)
         reactionController = rc
         val groq = GroqAiService(app, priorityResolver)
@@ -136,14 +144,25 @@ object PetEventManager {
             reactionController = rc,
             danceEngine = danceEngine
         )
+        appContextHandler = AppContextHandler(
+            context = app,
+            priorityResolver = priorityResolver,
+            reactionController = rc
+        )
+        buddyController.groqAiService = groq
+        buddyController.batteryProvider = { _batteryStatus.value.levelPct }
         danceEngine.onOverDanceHeatTriggered = { _ ->
-            atmosphere.triggerEvent(
-                event = AtmosphereTriggerEvent.DANCE_BODY_HEAT,
-                petKind = PetPreferences.settings.value.kind
-            )
+            if (PetPreferences.settings.value.companion.danceHeatEnabled) {
+                atmosphere.triggerEvent(
+                    event = AtmosphereTriggerEvent.DANCE_BODY_HEAT,
+                    petKind = PetPreferences.settings.value.kind
+                )
+            }
         }
         danceEngine.onOverDancePeeTriggered = {
-            livingController?.triggerBathroomFromDance()
+            if (PetPreferences.settings.value.companion.dancePeeEnabled) {
+                livingController?.triggerBathroomFromDance()
+            }
         }
         initialized = true
     }
@@ -173,6 +192,8 @@ object PetEventManager {
         motionManager?.attachSim(sim)
         groqAiService?.attachSim(sim)
         atmosphereController?.attachSim(sim)
+        chaosController.attach(sim, null)
+        appContextHandler?.start(sim)
         sim.onSpecialStarted = { kind ->
             atmosphereController?.triggerEvent(AtmosphereTriggerEvent.PET_SIGNATURE_MOVE, petKind = kind)
         }
@@ -213,6 +234,34 @@ object PetEventManager {
         sim?.onSpecialStarted = { kind ->
             atmosphereController?.triggerEvent(AtmosphereTriggerEvent.PET_SIGNATURE_MOVE, petKind = kind)
         }
+        if (sim != null) {
+            appContextHandler?.start(sim)
+            chaosController.attach(sim, null)
+        } else {
+            appContextHandler?.stop()
+            chaosController.stop()
+        }
+    }
+
+    internal fun bindBuddySim(primarySim: PetSim?, buddySim: PetSim?) {
+        chaosController.updateBuddy(buddySim)
+        danceEngine.attachBuddySim(buddySim)
+        if (primarySim != null && buddySim != null) {
+            boundPrimarySim = primarySim
+            primarySim.collisionPeer = buddySim
+            buddySim.collisionPeer = primarySim
+            buddyController.attach(primarySim, buddySim)
+        } else {
+            boundPrimarySim = null
+            primarySim?.collisionPeer = null
+            buddySim?.collisionPeer = null
+            buddyController.detach()
+        }
+    }
+
+    /** Manually triggers a Buddy Ecosystem activity from Settings test buttons. */
+    fun triggerBuddyActivity(type: com.example.companion.buddy.BuddyInteractionType) {
+        buddyController.triggerActivity(type)
     }
 
     /** Attaches an interactive Settings preview pet when the floating overlay is not active. */
@@ -245,6 +294,12 @@ object PetEventManager {
         atmosphereController?.attachSim(null)
         groqAiService?.stop()
         groqAiService?.attachSim(null)
+        appContextHandler?.stop()
+        boundPrimarySim?.collisionPeer = null
+        boundPrimarySim = null
+        danceEngine.attachBuddySim(null)
+        buddyController.detach()
+        chaosController.stop()
         danceEngine.stopAllLoops()
         reactionController?.attachSim(null)
     }
@@ -281,6 +336,8 @@ object PetEventManager {
         motionManager?.onScreenStateChanged(screenOn)
         atmosphereController?.onScreenStateChanged(screenOn)
         groqAiService?.onScreenStateChanged(screenOn)
+        appContextHandler?.onScreenStateChanged(screenOn)
+        chaosController.onScreenStateChanged(screenOn)
     }
 
     fun onDisplayRotationChanged(rotation: Int) {
@@ -360,6 +417,7 @@ object PetEventManager {
         motionManager?.onSettingsChanged()
         atmosphereController?.onSettingsChanged()
         groqAiService?.onSettingsChanged()
+        appContextHandler?.onSettingsUpdated()
         danceEngine.updateSettings(PetPreferences.settings.value)
         reactionController?.syncAmbientToSim()
     }

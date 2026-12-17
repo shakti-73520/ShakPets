@@ -92,10 +92,12 @@ internal abstract class PetArt(val d: Float) {
     open fun onRemote(s: PetSim, what: String, ms: Long): Boolean = false
     /** The window over other apps, px around the body center: left, top, right, bottom. */
     open fun windowFrame(s: PetSim, out: FloatArray) {
-        out[0] = -1.7f * r
-        out[1] = -2.9f * r
-        out[2] = 1.7f * r
-        out[3] = 1.6f * r
+        val scale = kotlin.math.max(1f, s.chaosScale) *
+            if (s.superAuraIntensity > 0.08f || s.bubbleTrapped) 1.18f else 1f
+        out[0] = -1.7f * r * scale
+        out[1] = -2.9f * r * scale
+        out[2] = 1.7f * r * scale
+        out[3] = 1.6f * r * scale
     }
     /** Where a touch counts (px around the body center, as [windowFrame]); false: anywhere in the window. */
     open fun hitFrame(s: PetSim, out: FloatArray): Boolean = false
@@ -255,7 +257,7 @@ internal fun DrawScope.drawFeet(
         val musicStep = if (s.musicDancing && !s.musicPaused && !s.held) {
             max(0f, sin(t * s.musicFootLiftFreq + side * PI_F)) * s.musicFootLiftAmp * r
         } else 0f
-        val lift = (if (s.trick == Trick.WANDER) max(0f, sin(t * 11f + side * PI_F)) * 0.14f * r else 0f) + musicStep
+        val lift = (if (s.trick == Trick.WANDER || s.isClimbing) max(0f, sin(t * (if (s.isClimbing) 13f else 11f) + side * PI_F)) * 0.14f * r else 0f) + musicStep
         val dangle = if (s.held) 0.12f * r else 0f
         val swing = s.legs.v + if (s.held) sin(t * 9f + side * PI_F) * 6f else 0f
         withTransform({
@@ -303,8 +305,8 @@ internal fun DrawScope.drawPet(s: PetSim, a: PetArt, particles: Boolean = true) 
     val cx = size.width / 2f + shiverX + motionShiftX
     val cy = size.height / 2f + bob + s.hop + squatY + motionShiftY
 
-    // Soft shadow on the "ground" line: shrinks while it hops, faint while held.
-    if (a.shadowAlpha > 0f) {
+    // Soft shadow on the "ground" line: shrinks while it hops, faint while held, hidden while climbing or edge-jumping.
+    if (a.shadowAlpha > 0f && !s.isClimbing && !s.isEdgeJumping) {
         val lift = (-(bob + s.hop) / (40f * d)).coerceIn(0f, 1f)
         val shadowW = r * 1.5f * (1f - 0.35f * lift)
         drawOval(
@@ -315,18 +317,43 @@ internal fun DrawScope.drawPet(s: PetSim, a: PetArt, particles: Boolean = true) 
     }
 
     val sq = (s.squash.v * a.squashScale).coerceIn(-0.35f, 0.35f)
-    val sx = (1f + sq) * (1f - breathe * 0.5f)
-    val sy = (1f - sq) * (1f + breathe)
+    val sx = (1f + sq) * (1f - breathe * 0.5f) * s.chaosScale
+    val sy = (1f - sq) * (1f + breathe) * s.chaosScale
     val flipTurn = if ((s.trick == Trick.BATHROOM_PEE || s.trick == Trick.BATHROOM_POOP) && s.bathroomPhase in 3..4) {
         -s.facing() * 14f
     } else 0f
     val upsideRot = if (s.motionUpsideDown) 180f else 0f
-    val rot = s.tilt.v * a.tiltScale + s.spin * a.spinScale + flipTurn + upsideRot
+    val rot = s.tilt.v * a.tiltScale + s.spin * a.spinScale + flipTurn + upsideRot + s.climbRot.v
     withTransform({
         translate(cx, cy)
         if (rot != 0f) rotate(rot, Offset.Zero)
         if (sx != 1f || sy != 1f) scale(sx, sy, Offset.Zero)
     }) {
+        if (s.superAuraIntensity > 0.04f) {
+            val auraColor = when (s.petKind) {
+                PetKind.CINDER -> Color(0xFFFF6D00)
+                PetKind.FROST -> Color(0xFF4FC3F7)
+                PetKind.KITSU -> Color(0xFFFFAB40)
+                PetKind.GEMMY -> Color(0xFFE040FB)
+                PetKind.BEEP -> Color(0xFF00E676)
+                PetKind.MOCHI -> Color(0xFFFF80AB)
+                PetKind.MIST -> Color(0xFFB388FF)
+                PetKind.LOTL -> Color(0xFF18FFFF)
+                PetKind.PACK -> Color(0xFFFFD54F)
+            }
+            val pulse = 1f + 0.14f * sin(t * 11f)
+            drawCircle(
+                color = auraColor.copy(alpha = 0.24f * s.superAuraIntensity),
+                radius = r * 1.48f * pulse,
+                center = Offset.Zero
+            )
+            drawCircle(
+                color = Color(0xFFFFEA00).copy(alpha = 0.55f * s.superAuraIntensity),
+                radius = r * 1.24f * pulse,
+                center = Offset.Zero,
+                style = Stroke(width = 2.0f * d)
+            )
+        }
         if (s.danceHeatLevel > 0.35f) {
             val heatAlpha = ((s.danceHeatLevel - 0.35f) * 0.42f).coerceIn(0f, 0.28f)
             val heatRadius = r * (1.28f + 0.14f * sin(t * 7f))
@@ -339,6 +366,24 @@ internal fun DrawScope.drawPet(s: PetSim, a: PetArt, particles: Boolean = true) 
         with(a) { drawCharacter(s, mood) }
         val ty = s.treatY(a.face.mouthY * r)
         if (ty != null) unit(0f, ty, 0.32f * r, rot = sin(s.trickT * 9f) * 12f) { with(a) { drawTreat() } }
+        if (s.bubbleTrapped) {
+            drawCircle(
+                color = Color(0xFF80DEEA).copy(alpha = 0.24f),
+                radius = r * 1.42f,
+                center = Offset.Zero
+            )
+            drawCircle(
+                color = Color.White.copy(alpha = 0.78f),
+                radius = r * 1.42f,
+                center = Offset.Zero,
+                style = Stroke(width = 2.0f * d)
+            )
+            drawCircle(
+                color = Color.White.copy(alpha = 0.75f),
+                radius = r * 0.24f,
+                center = Offset(-r * 0.52f, -r * 0.55f)
+            )
+        }
     }
 
     // Stylized cartoon urination droplet chain & bottom-edge splash (overlay draws full-screen via AtmosphereOverlay; previews draw local)

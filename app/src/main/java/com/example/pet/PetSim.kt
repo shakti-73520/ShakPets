@@ -12,6 +12,8 @@ import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.withFrameNanos
+import com.example.companion.sound.PetSoundEngine
+import com.example.companion.sound.PetSoundEvent
 import com.example.pet.pack.PackStates
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.delay
@@ -59,6 +61,7 @@ enum class Mood { NORMAL, HAPPY, LOVE, SURPRISED, DIZZY, SLEEP, ANGRY, THINKING 
 enum class Trick {
     NONE,
     WANDER,
+    CLIMB_EDGE,
     WAVE,
     HOP,
     SPIN,
@@ -84,6 +87,7 @@ internal class PetTuning(
     val sleepAfterS: Float = 50f, // NEVER_S: never falls asleep by itself
     val trickEvery: Float = 1f, // multiplies the 18–42 s gap between idle tricks; 0 = no tricks of its own
     val wander: Boolean = true,
+    val alwaysActiveLocomotion: Boolean = true,
     val speech: Boolean = true,
     val bubbleTime: Float = 1f,
     val agentReact: Boolean = true,
@@ -251,7 +255,30 @@ internal class PetSim(d0: Float) {
     private var lastBeat = -1
     private var wanderTX = 0f
     private var wanderTY = 0f
+    private var wanderNextJumpAt = 0f
     private var nextTrickAt = 8f
+    private var nextActiveRoamAt = 13f
+
+    val climbRot = Spring1() // wall/ceiling orientation (0=upright, 90=left edge, 180=top edge, -90=right edge)
+    var climbPhase = 0 // 0=none, 1=approaching edge, 2=climbing edge(s), 3=airborne edge jump
+    var climbEdge = 0 // 0=bottom, 1=left, 2=top, 3=right
+    var climbDir = 1 // 1=clockwise around perimeter, -1=counter-clockwise
+    var climbFullLoop = false
+    var climbCornersLeft = 0
+    var climbEdgeProgress = 0f
+    var climbJumpAtProgress = 0.55f
+    var climbLandY = 0f
+    private var climbEntryX = 0f
+    private var climbEntryY = 0f
+
+    val isClimbing: Boolean get() = trick == Trick.CLIMB_EDGE && climbPhase == 2
+    val isEdgeJumping: Boolean get() = trick == Trick.CLIMB_EDGE && climbPhase == 3
+
+    // Chaos & Superpowers visual state
+    var chaosScale = 1f
+    var bubbleTrapped = false
+    var superAuraIntensity = 0f
+    var superAuraUntilTime = -10f
     private var lastInteraction = 0f
     private var wokeAt = -10f
     private var pokes = 0
@@ -308,6 +335,9 @@ internal class PetSim(d0: Float) {
     var musicHeadBobDeg = 0f
     var danceHeatLevel = 0f
     private var nextHeatFxAt = 0f
+    /** Physical 2-pet rigid/elastic collision peer (primary <-> buddy). */
+    @Volatile var collisionPeer: PetSim? = null
+    private var lastPeerBumpAt = -10f
 
     fun mood(): Mood = when {
         time < tempMoodUntil -> tempMood
@@ -375,7 +405,7 @@ internal class PetSim(d0: Float) {
 
     // ---- low-power rest ----
 
-    private fun idleFor() = time - lastInteraction
+    internal fun idleFor() = time - lastInteraction
     /** Seconds since the last touch or agent news. */
     val idleTime: Float get() = time - lastInteraction
 
@@ -411,7 +441,10 @@ internal class PetSim(d0: Float) {
         if (picture && trick != Trick.NONE) wake = min(wake, time + max(0f, trickDur - trickT))
         if (!sleeping && !agentWorking) {
             wake = min(wake, nextTrickAt)
-            wake = min(wake, lastInteraction + tuning.sleepAfterS)
+            if (!tuning.alwaysActiveLocomotion) wake = min(wake, lastInteraction + tuning.sleepAfterS)
+        }
+        if (tuning.alwaysActiveLocomotion && !agentWorking) {
+            wake = min(wake, nextActiveRoamAt)
         }
         if (sleeping || agentWorking) wake = min(wake, nextFx)
         if (speechVisible) wake = min(wake, speechUntil)
@@ -453,7 +486,7 @@ internal class PetSim(d0: Float) {
         val busy = held || trick != Trick.NONE || (musicDancing && !musicPaused) ||
             hop != 0f || hopV != 0f || vx != 0f || vy != 0f ||
             !squash.settled(0.004f) || !tilt.settled(0.3f) || !antenna.settled(0.3f) || !legs.settled(0.3f) ||
-            !pose.settled(0.01f) || !motionLeanX.settled(0.01f) || !motionLeanY.settled(0.01f) ||
+            !pose.settled(0.01f) || !climbRot.settled(0.4f) || !motionLeanX.settled(0.01f) || !motionLeanY.settled(0.01f) ||
             !motionRoll.settled(0.3f) || busyParticles > 0
         return when {
             busy -> tuning.moveFps
@@ -489,6 +522,7 @@ internal class PetSim(d0: Float) {
             tilt.step((dragVx / d * 0.05f).coerceIn(-32f, 32f), 160f, 9f, dt)
             legs.step((dragVx / d * 0.08f).coerceIn(-45f, 45f), 120f, 6f, dt)
             antenna.step((-dragVx / d * 0.06f).coerceIn(-40f, 40f), 90f, 4f, dt)
+            resolvePeerCollision()
         } else {
             if (musicPaused && time >= musicFreezeUntil) musicPaused = false
             val dancingFrozen = musicDancing && (time < musicFreezeUntil || musicPaused)
@@ -499,11 +533,18 @@ internal class PetSim(d0: Float) {
                 if (dist < 5f * d) {
                     endTrick()
                 } else {
-                    val sp = min(70f * d, dist * 1.8f)
+                    val sp = min(72f * d, dist * 1.8f)
                     val k = min(1f, dt * 4f)
                     vx += (dx / dist * sp - vx) * k
                     vy += (dy / dist * sp - vy) * k
+                    if (dist > 42f * d && time >= wanderNextJumpAt && hop >= -2f * d) {
+                        jump(195f)
+                        squash.vel -= 2.2f
+                        wanderNextJumpAt = time + 1.5f + Random.nextFloat() * 1.4f
+                    }
                 }
+            } else if (trick == Trick.CLIMB_EDGE) {
+                stepClimbEdge(dt)
             } else if (musicDancing && !dancingFrozen) {
                 if (musicHomeX < 0f) {
                     musicHomeX = x
@@ -518,8 +559,8 @@ internal class PetSim(d0: Float) {
                 vx += (wantVx - vx) * kStage
                 vy += (wantVy - vy) * kStage
             }
-            if (trick != Trick.WANDER && (!musicDancing || dancingFrozen)) {
-                val allowVertSlide = !motionFlatOnSurface && abs(motionTargetLeanY) > 0.42f
+            if (trick != Trick.WANDER && trick != Trick.CLIMB_EDGE && (!musicDancing || dancingFrozen)) {
+                val allowVertSlide = !motionFlatOnSurface && abs(motionTargetLeanY) > 0.52f
                 val tiltSliding = !sleeping && !motionUpsideDown &&
                     trick != Trick.BATHROOM_PEE && trick != Trick.BATHROOM_POOP &&
                     boundsW > 0f && boundsH > 0f &&
@@ -530,7 +571,7 @@ internal class PetSim(d0: Float) {
                     val kDrive = min(1f, dt * 4.2f)
                     vx = (vx + (driveX - vx) * kDrive).coerceIn(-260f * d, 260f * d)
                     if (allowVertSlide) {
-                        val driveY = (motionTargetLeanY - 0.10f) * 165f * d
+                        val driveY = motionTargetLeanY * 155f * d
                         vy = (vy + (driveY - vy) * kDrive).coerceIn(-220f * d, 220f * d)
                     } else {
                         vy *= exp(-10f * dt)
@@ -548,13 +589,16 @@ internal class PetSim(d0: Float) {
             }
             x += vx * dt
             y += vy * dt
-            collide()
+            if (!isEdgeJumping) collide() else collideJumpArc()
+            resolvePeerCollision()
             dragVx = 0f
             dragVy = 0f
             prevX = x
             prevY = y
             val tiltTarget = when {
                 musicDancing -> (musicTargetTilt + (vx / d) * 0.03f + motionRoll.v * 0.45f).coerceIn(-34f, 34f)
+                isClimbing -> sin(animT * 7.5f) * 5.5f
+                isEdgeJumping -> (vx / d * 0.055f).coerceIn(-22f, 22f)
                 trick == Trick.DANCE -> sin(trickT * 9f) * 14f
                 trick == Trick.SHIVER -> sin(trickT * 48f) * 5.5f
                 trick == Trick.STUMBLE -> when {
@@ -567,8 +611,13 @@ internal class PetSim(d0: Float) {
             val kTilt = if (musicDancing && musicStyleHint == 6) 240f else 145f
             val cTilt = if (musicDancing && musicStyleHint == 6) 15f else 10f
             tilt.step(tiltTarget, kTilt, cTilt, dt)
+            val targetClimbAngle = desiredClimbAngleDeg()
+            val angleDiff = ((targetClimbAngle - climbRot.v + 540f) % 360f) - 180f
+            climbRot.step(climbRot.v + angleDiff, 170f, 13f, dt)
             val legsTarget = when {
                 musicDancing && !dancingFrozen -> musicTargetLegs
+                isClimbing -> sin(animT * 13f) * 18f
+                isEdgeJumping -> -16f
                 trick == Trick.BATHROOM_PEE || trick == Trick.BATHROOM_POOP -> if (bathroomPhase == 4) 18f else 0f
                 else -> motionLeanX.v * 14f
             }
@@ -618,13 +667,89 @@ internal class PetSim(d0: Float) {
         }
     }
 
+    private fun resolvePeerCollision() {
+        val peer = collisionPeer ?: return
+        if (boundsW <= 0f || peer.boundsW <= 0f || x < 0f || peer.x < 0f) return
+        if (isClimbing && peer.isClimbing) return
+        val minDist = (r + peer.r) * 0.90f
+        val dx = x - peer.x
+        val dy = y - peer.y
+        val dist = hypot(dx, dy)
+        if (dist >= minDist) return
+
+        val nx: Float
+        val ny: Float
+        if (dist > 0.001f) {
+            nx = dx / dist
+            ny = dy / dist
+        } else {
+            nx = if (x <= peer.x) -1f else 1f
+            ny = 0f
+        }
+        val pen = minDist - dist
+        val totalR = (r + peer.r).coerceAtLeast(1f)
+        val wSelf = peer.r / totalR
+        val wPeer = r / totalR
+
+        when {
+            held && !peer.held -> {
+                peer.x = (peer.x - nx * pen).coerceIn(peer.minX(), peer.maxX())
+                peer.y = (peer.y - ny * pen).coerceIn(peer.minY(), peer.maxY())
+                peer.vx -= nx * 95f * peer.d
+                peer.vy -= ny * 95f * peer.d
+                if (time - lastPeerBumpAt > 0.45f) {
+                    lastPeerBumpAt = time
+                    peer.wakeForCompanion()
+                    peer.squash.vel += 3.0f
+                    peer.tilt.vel -= nx * 90f
+                    if (peer.livingEffectsEnabled) peer.burst(P_SPARKLE, 2)
+                }
+            }
+            !held && peer.held -> {
+                x = (x + nx * pen).coerceIn(minX(), maxX())
+                y = (y + ny * pen).coerceIn(minY(), maxY())
+                vx += nx * 95f * d
+                vy += ny * 95f * d
+                if (time - lastPeerBumpAt > 0.45f) {
+                    lastPeerBumpAt = time
+                    wakeForCompanion()
+                    squash.vel += 3.0f
+                    tilt.vel += nx * 90f
+                }
+            }
+            !held && !peer.held -> {
+                x = (x + nx * pen * wSelf).coerceIn(minX(), maxX())
+                y = (y + ny * pen * wSelf).coerceIn(minY(), maxY())
+                peer.x = (peer.x - nx * pen * wPeer).coerceIn(peer.minX(), peer.maxX())
+                peer.y = (peer.y - ny * pen * wPeer).coerceIn(peer.minY(), peer.maxY())
+
+                val rvn = (vx - peer.vx) * nx + (vy - peer.vy) * ny
+                if (rvn < 0f) {
+                    val restitution = 0.58f
+                    val j = -(1f + restitution) * rvn
+                    vx += nx * j * wSelf
+                    vy += ny * j * wSelf
+                    peer.vx -= nx * j * wPeer
+                    peer.vy -= ny * j * wPeer
+                    if (-rvn > 75f * d && time - lastPeerBumpAt > 0.45f) {
+                        lastPeerBumpAt = time
+                        squash.vel += 3.2f
+                        peer.squash.vel += 3.2f
+                        tilt.vel += nx * 85f
+                        peer.tilt.vel -= nx * 85f
+                    }
+                }
+            }
+        }
+    }
+
     private fun collide() {
         val lx = minX()
         val hx = maxX()
         val ly = minY()
         val hy = maxY()
         val holdingHorizAtEdge = abs(motionTargetLeanX) > 0.36f
-        val holdingVertAtEdge = !motionFlatOnSurface && abs(motionTargetLeanY) > 0.42f
+        val holdingVertAtEdge = !motionFlatOnSurface && abs(motionTargetLeanY) > 0.52f
         val holdingX = holdingHorizAtEdge || holdingVertAtEdge
         if (x < lx) {
             x = lx
@@ -874,24 +999,44 @@ internal class PetSim(d0: Float) {
             if (shiverAmt > 0f) shiverAmt = max(0f, shiverAmt - dt * 2.5f)
         }
 
+        if (tuning.alwaysActiveLocomotion && !held && !agentWorking && !musicDancing && !bubbleTrapped && trick == Trick.NONE) {
+            if (time >= nextActiveRoamAt) {
+                if (sleeping) sleeping = false
+                val roll = Random.nextInt(100)
+                when {
+                    roll < 44 -> startTrick(Trick.WANDER)
+                    roll < 80 -> startTrick(Trick.CLIMB_EDGE)
+                    else -> {
+                        val dir = if (x < boundsW * 0.5f) 1f else -1f
+                        vx = dir * (95f + Random.nextFloat() * 75f) * d
+                        jump(215f)
+                        startTrick(Trick.HOP)
+                    }
+                }
+                scheduleNextActiveRoam()
+                scheduleNextTrick()
+            }
+        }
+
         if (!held && !sleeping && !agentWorking && trick == Trick.NONE) {
-            if (idleFor() > tuning.sleepAfterS) {
+            if (!tuning.alwaysActiveLocomotion && idleFor() > tuning.sleepAfterS) {
                 sleeping = true
                 nextFx = time + 0.4f
             } else if (time > nextTrickAt) {
                 if (tuning.trickEvery > 0f) {
                     val roll = Random.nextInt(100)
                     var t = when {
-                        roll < 30 -> Trick.WANDER
-                        roll < 46 -> Trick.LOOK_AROUND
-                        roll < 57 -> Trick.WAVE
-                        roll < 67 -> Trick.HOP
-                        roll < 75 -> Trick.SPIN
-                        roll < 84 -> Trick.YAWN
-                        roll < 93 -> Trick.SPECIAL
+                        roll < 24 -> Trick.WANDER
+                        roll < 44 -> Trick.CLIMB_EDGE
+                        roll < 56 -> Trick.LOOK_AROUND
+                        roll < 65 -> Trick.WAVE
+                        roll < 74 -> Trick.HOP
+                        roll < 81 -> Trick.SPIN
+                        roll < 88 -> Trick.YAWN
+                        roll < 94 -> Trick.SPECIAL
                         else -> Trick.DANCE
                     }
-                    if (t == Trick.WANDER && !tuning.wander) t = Trick.LOOK_AROUND
+                    if ((t == Trick.WANDER || t == Trick.CLIMB_EDGE) && !tuning.wander) t = Trick.LOOK_AROUND
                     startTrick(t)
                 }
                 scheduleNextTrick()
@@ -925,6 +1070,10 @@ internal class PetSim(d0: Float) {
         nextTrickAt = if (tuning.trickEvery <= 0f) time + NEVER_S else time + (18f + Random.nextFloat() * 24f) * tuning.trickEvery
     }
 
+    private fun scheduleNextActiveRoam() {
+        nextActiveRoamAt = time + 12f + Random.nextFloat() * 13f
+    }
+
     // Treat: falls from above into the mouth (0–0.7 s), chewing (to 1.7 s), then hearts.
     private fun stepEat(prev: Float, t: Float) {
         mouthOpen = when {
@@ -935,6 +1084,7 @@ internal class PetSim(d0: Float) {
         if (prev < 0.7f && t >= 0.7f) {
             squash.vel += 5f
             light()
+            PetSoundEngine.play(petKind, PetSoundEvent.EAT_TREAT)
             art?.crumbs(this)
         }
         if (prev < 1.75f && t >= 1.75f) {
@@ -1092,6 +1242,12 @@ internal class PetSim(d0: Float) {
     fun setMood(m: Mood, dur: Float) {
         tempMood = m
         tempMoodUntil = time + dur
+        when (m) {
+            Mood.LOVE -> PetSoundEngine.play(petKind, PetSoundEvent.LOVE)
+            Mood.ANGRY -> PetSoundEngine.play(petKind, PetSoundEvent.ANGRY_POKE)
+            Mood.DIZZY -> PetSoundEngine.play(petKind, PetSoundEvent.DIZZY)
+            else -> Unit
+        }
     }
 
     /** Shows a speech bubble scaled dynamically to word count so jokes stay long enough to read cleanly. */
@@ -1112,7 +1268,10 @@ internal class PetSim(d0: Float) {
     }
 
     fun jump(power: Float) {
-        if (hop > -4f * d) hopV = -power * d
+        if (hop > -4f * d) {
+            hopV = -power * d
+            PetSoundEngine.play(petKind, PetSoundEvent.JUMP)
+        }
     }
 
     fun light() {
@@ -1148,6 +1307,7 @@ internal class PetSim(d0: Float) {
         bathroomMessDropped = false
         trickDur = when (t) {
             Trick.WANDER -> 7f
+            Trick.CLIMB_EDGE -> 28f
             Trick.WAVE -> 1.8f
             Trick.HOP -> 1.2f
             Trick.SPIN -> 0.75f
@@ -1169,6 +1329,7 @@ internal class PetSim(d0: Float) {
         }
         when (t) {
             Trick.WANDER -> pickWanderTarget()
+            Trick.CLIMB_EDGE -> startClimbEdge()
             Trick.BATHROOM_PEE, Trick.BATHROOM_POOP -> {
                 bathroomStartX = x
                 val shift = (Random.nextFloat() * 2f - 1f) * 36f * d
@@ -1176,16 +1337,20 @@ internal class PetSim(d0: Float) {
                 bathroomPhase = 1
             }
             Trick.WAVE -> if (!speechVisible && Random.nextInt(2) == 0) say(lines.hello(), 1.8f)
-            Trick.YAWN -> if (!speechVisible) say("*yawn* 🥱", 1.6f)
+            Trick.YAWN -> {
+                if (!speechVisible) say("*yawn* 🥱", 1.6f)
+                PetSoundEngine.play(petKind, PetSoundEvent.SLEEP_YAWN)
+            }
             Trick.SPECIAL -> {
                 art?.specialStart(this)
                 onSpecialStarted?.invoke(petKind)
+                PetSoundEngine.play(petKind, PetSoundEvent.SPECIAL_MOVE)
             }
             else -> Unit
         }
     }
 
-    private fun endTrick() {
+    internal fun endTrick() {
         trick = Trick.NONE
         trickT = 0f
         spin = 0f
@@ -1196,6 +1361,9 @@ internal class PetSim(d0: Float) {
         strainAmt = 0f
         blushAmt = 0f
         shiverAmt = 0f
+        climbPhase = 0
+        climbFullLoop = false
+        climbCornersLeft = 0
         lastBeat = -1
     }
 
@@ -1206,6 +1374,234 @@ internal class PetSim(d0: Float) {
         val hiY = min(maxY(), boundsH * 0.85f).coerceAtLeast(loY)
         wanderTX = (x + cos(ang) * dist).coerceIn(minX(), maxX())
         wanderTY = (y + sin(ang) * dist).coerceIn(loY, hiY)
+        wanderNextJumpAt = time + 0.9f + Random.nextFloat() * 1.1f
+    }
+
+    private fun startClimbEdge() {
+        if (boundsW <= r * 4f || boundsH <= r * 4f) {
+            endTrick()
+            return
+        }
+        val lx = minX()
+        val hx = maxX()
+        val ly = minY()
+        val hy = maxY()
+        val distLeft = abs(x - lx)
+        val distRight = abs(hx - x)
+        val distTop = abs(y - ly)
+        // Pick the nearest climbable edge (left, right, or top) so entry feels natural.
+        climbEdge = when {
+            distTop < distLeft && distTop < distRight && distTop < boundsH * 0.25f -> 2
+            distLeft <= distRight -> 1
+            else -> 3
+        }
+        climbDir = if (Random.nextBoolean()) 1 else -1
+        val fullChance = if (petKind == PetKind.MOCHI || petKind == PetKind.KITSU) 0.38f else 0.26f
+        climbFullLoop = Random.nextFloat() < fullChance
+        climbCornersLeft = if (climbFullLoop) 4 else Random.nextInt(0, 3)
+        climbJumpAtProgress = 0.22f + Random.nextFloat() * 0.62f
+
+        when (climbEdge) {
+            1 -> {
+                climbEntryX = lx
+                climbEntryY = y.coerceIn(ly + (hy - ly) * 0.12f, hy - (hy - ly) * 0.12f)
+                climbEdgeProgress = ((climbEntryY - ly) / max(1f, hy - ly)).coerceIn(0.05f, 0.95f)
+            }
+            3 -> {
+                climbEntryX = hx
+                climbEntryY = y.coerceIn(ly + (hy - ly) * 0.12f, hy - (hy - ly) * 0.12f)
+                climbEdgeProgress = ((climbEntryY - ly) / max(1f, hy - ly)).coerceIn(0.05f, 0.95f)
+            }
+            else -> {
+                climbEntryX = x.coerceIn(lx + (hx - lx) * 0.12f, hx - (hx - lx) * 0.12f)
+                climbEntryY = ly
+                climbEdgeProgress = ((climbEntryX - lx) / max(1f, hx - lx)).coerceIn(0.05f, 0.95f)
+            }
+        }
+        climbPhase = 1
+    }
+
+    private fun desiredClimbAngleDeg(): Float {
+        if (trick != Trick.CLIMB_EDGE || climbPhase != 2) return 0f
+        return when (climbEdge) {
+            1 -> 90f   // Left wall: feet against left edge
+            2 -> 180f  // Top edge (ceiling): feet clinging to top
+            3 -> -90f  // Right wall: feet against right edge
+            else -> 0f // Bottom edge: upright walking
+        }
+    }
+
+    private fun stepClimbEdge(dt: Float) {
+        val lx = minX()
+        val hx = maxX()
+        val ly = minY()
+        val hy = maxY()
+        val spanX = max(1f, hx - lx)
+        val spanY = max(1f, hy - ly)
+
+        when (climbPhase) {
+            1 -> {
+                // Approach the chosen wall/ceiling entry point.
+                val dx = climbEntryX - x
+                val dy = climbEntryY - y
+                val dist = hypot(dx, dy)
+                if (dist < 7f * d) {
+                    x = climbEntryX
+                    y = climbEntryY
+                    vx = 0f
+                    vy = 0f
+                    climbPhase = 2
+                    squash.vel -= 2.0f
+                    light()
+                } else {
+                    val sp = min(105f * d, dist * 2.4f)
+                    val k = min(1f, dt * 5f)
+                    vx += (dx / dist * sp - vx) * k
+                    vy += (dy / dist * sp - vy) * k
+                    if (dy < -30f * d && hop >= -2f * d && Random.nextFloat() < dt * 1.4f) {
+                        jump(190f)
+                    }
+                }
+            }
+            2 -> {
+                // Climb along the active edge; round corners or jump off from any height.
+                val baseSpeed = when (petKind) {
+                    PetKind.MOCHI, PetKind.KITSU -> 88f
+                    PetKind.FROST, PetKind.BEEP -> 68f
+                    else -> 78f
+                } * d
+                val span = if (climbEdge == 1 || climbEdge == 3) spanY else spanX
+                // Progress along edge in clockwise direction (0..1):
+                // bottom(0): right->left (hx->lx) when dir=+1
+                // left(1): bottom->top (hy->ly) when dir=+1
+                // top(2): left->right (lx->hx) when dir=+1
+                // right(3): top->bottom (ly->hy) when dir=+1
+                val step = (baseSpeed * dt) / span
+                val signedStep = when (climbEdge) {
+                    0 -> -climbDir * step
+                    1 -> -climbDir * step
+                    2 -> climbDir * step
+                    else -> climbDir * step
+                }
+                climbEdgeProgress = (climbEdgeProgress + signedStep)
+
+                when (climbEdge) {
+                    0 -> { x = lx + climbEdgeProgress.coerceIn(0f, 1f) * spanX; y = hy }
+                    1 -> { x = lx; y = ly + climbEdgeProgress.coerceIn(0f, 1f) * spanY }
+                    2 -> { x = lx + climbEdgeProgress.coerceIn(0f, 1f) * spanX; y = ly }
+                    3 -> { x = hx; y = ly + climbEdgeProgress.coerceIn(0f, 1f) * spanY }
+                }
+                vx = 0f
+                vy = 0f
+
+                // Jump off mid-edge at any height once corners are done (if not doing a bottom-walk finish).
+                if (climbCornersLeft <= 0 && climbEdge != 0) {
+                    val distToJump = abs(climbEdgeProgress - climbJumpAtProgress)
+                    if (distToJump <= step * 1.4f + 0.02f) {
+                        launchEdgeJump()
+                        return
+                    }
+                }
+
+                // Reached a corner!
+                if (climbEdgeProgress <= 0f || climbEdgeProgress >= 1f) {
+                    if (climbFullLoop && climbCornersLeft <= 0) {
+                        // Completed full perimeter round all edges!
+                        if (Random.nextFloat() < 0.55f && climbEdge != 0) {
+                            launchEdgeJump()
+                        } else {
+                            endTrick()
+                        }
+                        return
+                    }
+                    if (climbCornersLeft > 0) {
+                        climbCornersLeft--
+                    }
+                    val prevEdge = climbEdge
+                    climbEdge = ((climbEdge + climbDir) % 4 + 4) % 4
+                    // Map corner continuity cleanly into the next edge's 0..1 coordinate.
+                    climbEdgeProgress = when (prevEdge to climbEdge) {
+                        0 to 1, 1 to 0 -> 1f
+                        1 to 2, 2 to 1 -> 0f
+                        2 to 3, 3 to 2 -> 0f
+                        3 to 0, 0 to 3 -> 1f
+                        else -> if (climbEdgeProgress <= 0f) 0f else 1f
+                    }
+                    climbJumpAtProgress = 0.22f + Random.nextFloat() * 0.62f
+                    squash.vel -= 1.5f
+                    if (petKind == PetKind.BEEP) burst(P_DIGITAL, 2)
+                }
+            }
+            3 -> {
+                // Airborne parabolic jump off the edge!
+                vy += 1050f * d * dt
+                if (y >= climbLandY && vy > 0f) {
+                    y = climbLandY
+                    vx *= 0.25f
+                    vy = 0f
+                    onEdgeJumpLanding()
+                    endTrick()
+                }
+            }
+            else -> endTrick()
+        }
+    }
+
+    private fun launchEdgeJump() {
+        val lx = minX()
+        val hx = maxX()
+        val ly = minY()
+        val hy = maxY()
+        climbPhase = 3
+        val horizKick = (135f + Random.nextFloat() * 85f) * d
+        vx = when (climbEdge) {
+            1 -> horizKick
+            3 -> -horizKick
+            else -> (if (x > (lx + hx) * 0.5f) -1f else 1f) * horizKick * 0.8f
+        }
+        vy = when (climbEdge) {
+            2 -> (60f + Random.nextFloat() * 70f) * d // drop/leap down from ceiling
+            else -> -(190f + Random.nextFloat() * 110f) * d // arc upward & outward from side wall
+        }
+        val minLand = max(y + 30f * d, ly + (hy - ly) * 0.35f).coerceAtMost(hy)
+        climbLandY = (minLand + Random.nextFloat() * (hy - minLand)).coerceIn(ly, hy)
+        squash.vel -= 3.2f
+        setMood(Mood.HAPPY, 1.4f)
+        if (petKind == PetKind.CINDER) burst(P_SMOKE, 3) else burst(P_SPARKLE, 3)
+    }
+
+    private fun onEdgeJumpLanding() {
+        squash.vel += 5.2f
+        light()
+        PetSoundEngine.play(petKind, PetSoundEvent.LAND)
+        when (petKind) {
+            PetKind.GEMMY -> burst(P_SPARKLE, 5)
+            PetKind.KITSU -> burst(P_SPARKLE, 4)
+            PetKind.FROST -> burst(P_SMOKE, 4)
+            PetKind.BEEP -> burst(P_DIGITAL, 4)
+            PetKind.MOCHI -> burst(P_HEART, 3)
+            PetKind.CINDER -> burst(P_SMOKE, 4)
+            PetKind.MIST -> burst(P_SPARKLE, 3)
+            PetKind.LOTL -> burst(P_SUDS, 4)
+            PetKind.PACK -> burst(P_SPARKLE, 4)
+        }
+    }
+
+    private fun collideJumpArc() {
+        val lx = minX()
+        val hx = maxX()
+        val ly = minY()
+        val hy = maxY()
+        if (x < lx) { x = lx; vx = abs(vx) * 0.45f }
+        if (x > hx) { x = hx; vx = -abs(vx) * 0.45f }
+        if (y < ly) { y = ly; vy = abs(vy) * 0.3f }
+        if (y > hy) {
+            y = hy
+            vx *= 0.25f
+            vy = 0f
+            onEdgeJumpLanding()
+            endTrick()
+        }
     }
 
     private fun slot(): Int {
@@ -1400,7 +1796,7 @@ internal class PetSim(d0: Float) {
         if (working) {
             workStartedAt = time
             sleeping = false
-            if (trick == Trick.WANDER || trick == Trick.YAWN || trick == Trick.STRETCH || trick == Trick.GROOM) endTrick()
+            if (trick == Trick.WANDER || trick == Trick.CLIMB_EDGE || trick == Trick.YAWN || trick == Trick.STRETCH || trick == Trick.GROOM) endTrick()
             if (!menuOpen && Random.nextInt(2) == 0) say(lines.work(), 1.8f)
         } else if (time - workStartedAt > 3f && time - celebratedAt >= 4f) {
             celebrate()
@@ -1418,6 +1814,7 @@ internal class PetSim(d0: Float) {
         burst(P_SPARKLE, 8)
         art?.celebrate(this)
         art?.onCue(this, PetArt.CUE_DONE)
+        PetSoundEngine.play(petKind, PetSoundEvent.HAPPY_CELEBRATE)
         // a bubble would close an open menu / glance (it shows the news itself)
         if (!menuOpen) say(lines.done(), 2.4f)
     }
@@ -1558,7 +1955,7 @@ internal class PetSim(d0: Float) {
     fun onChatNeedsYou(line: String) {
         if (!tuning.agentReact) return
         wakeForNews()
-        if (trick == Trick.WANDER || trick == Trick.YAWN) endTrick()
+        if (trick == Trick.WANDER || trick == Trick.CLIMB_EDGE || trick == Trick.YAWN) endTrick()
         setMood(Mood.SURPRISED, 1.8f)
         jump(260f)
         antenna.vel += 320f
@@ -1671,6 +2068,16 @@ internal class PetSim(d0: Float) {
             return
         }
         if (time - wokeAt < 1f) return // this tap just woke it up
+        PetSoundEngine.play(petKind, PetSoundEvent.TAP)
+        if (bubbleTrapped) {
+            bubbleTrapped = false
+            burst(P_SUDS, 8)
+            jump(170f)
+            setMood(Mood.HAPPY, 1.8f)
+            PetSoundEngine.play(petKind, PetSoundEvent.LAND)
+            say("POP! Freed from bubble! 🫧✨", 1.8f)
+            return
+        }
 
         // Context-aware pokes: do not corrupt ongoing eating / music / bathroom states!
         if (trick == Trick.BATHROOM_PEE || trick == Trick.BATHROOM_POOP) {
@@ -1810,6 +2217,7 @@ internal class PetSim(d0: Float) {
         art?.onCue(this, PetArt.CUE_DOUBLE)
         say("Wheee! ✨", 1.4f)
         light()
+        PetSoundEngine.play(petKind, PetSoundEvent.DOUBLE_TAP_SPIN)
     }
 
     /**
@@ -1963,7 +2371,7 @@ internal class PetSim(d0: Float) {
         if (!was) {
             workStartedAt = time
             sleeping = false
-            if (trick == Trick.WANDER || trick == Trick.YAWN || trick == Trick.STRETCH || trick == Trick.GROOM) endTrick()
+            if (trick == Trick.WANDER || trick == Trick.CLIMB_EDGE || trick == Trick.YAWN || trick == Trick.STRETCH || trick == Trick.GROOM) endTrick()
             say(lines.work(), 1.8f)
         } else {
             celebrate()

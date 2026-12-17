@@ -69,6 +69,8 @@ data class CompanionSettings(
     val beatParticleEffects: Boolean = true,
     val specialOnDrops: Boolean = true,
     val danceWhenScreenOff: Boolean = false,
+    val danceHeatEnabled: Boolean = true,
+    val dancePeeEnabled: Boolean = true,
     val audioAnalysisMode: com.example.companion.music.AudioAnalysisMode = com.example.companion.music.AudioAnalysisMode.AUTO,
 
     // ---- Part 2: Notification & Attention Companion (app-specific) ----
@@ -93,7 +95,20 @@ data class CompanionSettings(
     val groq: com.example.companion.ai.GroqAiSettings = com.example.companion.ai.GroqAiSettings(),
 
     // ---- Part 6: Full-Screen Atmosphere & Dynamic Visual Effects Engine ----
-    val atmosphere: com.example.companion.atmosphere.AtmosphereConfig = com.example.companion.atmosphere.AtmosphereConfig()
+    val atmosphere: com.example.companion.atmosphere.AtmosphereConfig = com.example.companion.atmosphere.AtmosphereConfig(),
+
+    // ---- Part 7: App-Context Pet Personalities ----
+    val appContext: com.example.companion.context.AppContextSettings = com.example.companion.context.AppContextSettings(),
+
+    // ---- Part 8: Multi-Pet Buddy Ecosystem ----
+    val buddy: com.example.companion.buddy.BuddySettings = com.example.companion.buddy.BuddySettings(),
+
+    // ---- Part 9: Dedicated Pet Sound Ecosystem ----
+    val petSoundsEnabled: Boolean = false,
+    val petSoundVolume: Float = 0.75f,
+
+    // ---- Part 10: Chaos, Parkour, Arcade & Superpowers ----
+    val chaos: com.example.companion.chaos.ChaosSettings = com.example.companion.chaos.ChaosSettings()
 ) {
     fun toJson(): JSONObject = JSONObject().apply {
         put("batOn", batteryEnabled)
@@ -146,6 +161,8 @@ data class CompanionSettings(
         put("medBeatFx", beatParticleEffects)
         put("medDrops", specialOnDrops)
         put("medScrOff", danceWhenScreenOff)
+        put("medHeat", danceHeatEnabled)
+        put("medPee", dancePeeEnabled)
         put("medMode", audioAnalysisMode.id)
 
         put("notOn", notifAttentionEnabled)
@@ -159,6 +176,11 @@ data class CompanionSettings(
         put("motion", motion.toJson())
         put("groq", groq.toJson())
         put("atmosphere", atmosphere.toJson())
+        put("appCtx", appContext.toJson())
+        put("buddy", buddy.toJson())
+        put("sndOn", petSoundsEnabled)
+        put("sndVol", petSoundVolume.toDouble())
+        put("chaos", chaos.toJson())
     }
 
     companion object {
@@ -229,6 +251,8 @@ data class CompanionSettings(
                 beatParticleEffects = o.optBoolean("medBeatFx", true),
                 specialOnDrops = o.optBoolean("medDrops", true),
                 danceWhenScreenOff = o.optBoolean("medScrOff", false),
+                danceHeatEnabled = o.optBoolean("medHeat", true),
+                dancePeeEnabled = o.optBoolean("medPee", true),
                 audioAnalysisMode = com.example.companion.music.AudioAnalysisMode.of(o.optString("medMode", "auto")),
                 notifAttentionEnabled = o.optBoolean("notOn", false),
                 notifQuietMode = o.optBoolean("notQuiet", false),
@@ -239,7 +263,12 @@ data class CompanionSettings(
                 living = com.example.companion.life.LivingPetSettings.fromJson(o.optJSONObject("living")),
                 motion = com.example.companion.motion.MotionSenseSettings.fromJson(o.optJSONObject("motion")),
                 groq = com.example.companion.ai.GroqAiSettings.fromJson(o.optJSONObject("groq")),
-                atmosphere = com.example.companion.atmosphere.AtmosphereConfig.fromJson(o.optJSONObject("atmosphere"))
+                atmosphere = com.example.companion.atmosphere.AtmosphereConfig.fromJson(o.optJSONObject("atmosphere")),
+                appContext = com.example.companion.context.AppContextSettings.fromJson(o.optJSONObject("appCtx")),
+                buddy = com.example.companion.buddy.BuddySettings.fromJson(o.optJSONObject("buddy")),
+                petSoundsEnabled = o.optBoolean("sndOn", false),
+                petSoundVolume = o.optDouble("sndVol", 0.75).toFloat().coerceIn(0.1f, 1.0f),
+                chaos = com.example.companion.chaos.ChaosSettings.fromJson(o.optJSONObject("chaos"))
             )
         }
     }
